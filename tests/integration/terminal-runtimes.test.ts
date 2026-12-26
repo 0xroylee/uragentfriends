@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { call, initialize, initialized, mcp } from "./mcp-sandbox.ts";
+import { changedFiles } from "../../packages/runtimes/src/worktree.ts";
 
 const root = join(import.meta.dir, "../..");
 const cli = join(root, "apps/cli/dist/gettomo.js");
@@ -418,6 +419,19 @@ for (const runtime of ["orca", "herdr", "rex"])
       p.untouched();
       expect(readFileSync(join(tree.path, "a.txt"), "utf8")).toBe("WRITE second");
     }, 40000);
+
+test("Inbox change review reads eligible tracked and new files without staging them", () => {
+  const p = project("rex");
+  const { workspace } = p.ok(["ask", "max", "WRITE first", "--edit"]);
+  writeFileSync(join(workspace.path, "new.txt"), "new");
+  writeFileSync(join(workspace.path, ".env"), "private");
+  writeFileSync(join(workspace.path, "MEMORY.md"), "private");
+  const before = git(workspace.path, "status", "--porcelain");
+  expect(changedFiles(p.env, workspace)).toEqual(["a.txt", "new.txt"]);
+  expect(git(workspace.path, "status", "--porcelain")).toBe(before);
+  expect(p.calls()).toHaveLength(1);
+  p.untouched();
+});
 
 test("concurrent editable sessions get separate worktrees and duplicates add none", () => {
   const p = project("rex");

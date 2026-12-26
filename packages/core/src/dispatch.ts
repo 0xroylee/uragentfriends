@@ -411,7 +411,12 @@ export const dispatch = (
     });
   });
 
-export const awaitTask = (task: Task, timeoutMs: number, deadlineMs?: number) =>
+export const awaitTask = (
+  task: Task,
+  timeoutMs: number,
+  deadlineMs?: number,
+  replyOnly?: { messageId: string; authorized: () => boolean },
+) =>
   Effect.gen(function* () {
     const runtime = yield* AgentRuntime;
     const ledger = yield* Ledger;
@@ -425,6 +430,8 @@ export const awaitTask = (task: Task, timeoutMs: number, deadlineMs?: number) =>
     )
       return yield* failWith("blocked", `Task #${task.id} has no matching delivered receipt.`);
     let messageId: string | null = receipt.messageId;
+    if (replyOnly && (receipt.agentId !== task.agentId || messageId !== replyOnly.messageId))
+      return yield* failWith("conflict", "The selected turn changed.");
     if (task.kind === "attached" || receipt.agentId !== task.agentId) {
       const link = yield* ledger.session(task.agentId);
       if (
@@ -462,6 +469,10 @@ export const awaitTask = (task: Task, timeoutMs: number, deadlineMs?: number) =>
           }),
       ),
     );
+    // Inbox collection may only record a completed reply. A stale runtime snapshot,
+    // permission pause or timeout must leave the pending task untouched.
+    if (replyOnly && (outcome.status !== "completed" || !replyOnly.authorized()))
+      return yield* failWith("conflict", "The selected reply is no longer ready.");
     switch (outcome.status) {
       case "completed":
         return yield* ledger.updateTask(

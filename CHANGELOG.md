@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added [private inbox cards](docs/sessions.md#what-needs-you) to Slack, Telegram and Discord. The paired owner can inspect task details, collect an existing reply without starting team work, review recent worktree changes and prepare a revision request.
 - Added [`gettomo mcp`](docs/mcp.md) for personal agents to discover teammates, inspect sessions and team runs, dispatch read-only work, collect replies and preview delivery over stdio. (#49)
 - Added structured MCP results, recovery guidance, a reusable [GetTomo skill](skills/gettomo/SKILL.md) and an opt-in live Codex evaluation. MCP returns the original client request ID for safe retries and reports the whole team’s answer. (#49)
 - Documented the [Focus-Shield design](docs/focus-shield.md) for notifications, opt-in channel participation and a single round of peer review. (#50)

@@ -3,7 +3,11 @@ import {
   ACTIVITY_GROUPS,
   FriendsError,
   readActivityCard,
-  readActivityInbox,
+  readInboxCards,
+  readRecentCards,
+  inboxDetail,
+  type InboxAction,
+  type InboxSelection,
   setActivityWatch,
   type ActivityItem,
   type ActivityWatchHandle,
@@ -34,10 +38,12 @@ export interface RenderedActivityCard {
 }
 
 type ActivityPage = { view: "activity" | "find"; page: number };
-type InboxPage = { view: "inbox"; page: number };
+type InboxPage = { view: "inbox"; page: number; recent?: boolean };
+type DetailPage = InboxPage & { selection: InboxSelection; action: InboxAction };
 type Page = ActivityPage | InboxPage;
 type Action =
   | InboxPage
+  | DetailPage
   | (ActivityPage & {
       watch?: ActivityWatchHandle & { followed: boolean };
     });
@@ -59,7 +65,7 @@ export const activityRefusal = (primary: boolean, thread: boolean, dm: DmState) 
           ? activityDmOnly
           : null;
 
-const line = ({ taskId, friend, target, group, reason }: ActivityItem) => {
+const activityLine = ({ taskId, friend, target, group, reason }: ActivityItem) => {
   const heading = ACTIVITY_GROUPS.find(([, , status]) => status === group)?.[1] ?? "Quiet";
   return `${taskId ? "#" + taskId : "Unknown task"} [${friend}]${target.startsWith("@") ? " " + target : ""} · ${heading} / ${reason}`;
 };
@@ -82,12 +88,22 @@ const safe = async (operation: () => Promise<CardResult>): Promise<CardResult> =
   }
 };
 
+// The list never includes private text. Only an explicit detail click renders excerpts.
+const excerpt = (raw: string, limit: number) => {
+  const text = raw
+    .replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")
+    .replaceAll("@", "＠")
+    .trim();
+  if (text.length <= limit) return text;
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+};
+
 export function makeActivityControl(execute: Execute, now = Date.now) {
   const tokens = new Map<string, Entry>();
   let generation = 0;
   const render = async (
     channel: string,
-    state: Page,
+    state: Page | DetailPage,
     authorized: () => boolean,
     notice = "",
   ): Promise<Render | null> => {
@@ -107,8 +123,81 @@ export function makeActivityControl(execute: Execute, now = Date.now) {
       ...(page < last ? [button("Next >", { ...state, page: page + 1 })] : []),
     ];
     let card: RenderedActivityCard;
-    if (state.view === "inbox") {
-      const projects = await execute(readActivityInbox);
+    if (state.view === "inbox" && "selection" in state) {
+      const { page, recent, action } = state;
+      const back: InboxPage = { view: "inbox", page, recent: !!recent };
+      const inbox = button(recent ? "Back to results" : "Back to inbox", back);
+      const current = () => currentGeneration === generation && authorized();
+      const detail = await execute(inboxDetail(state.selection, action, current)).catch(() => null);
+      if (!current()) return null;
+      if (!detail) {
+        card = {
+          text: "This task changed or could not be verified. Refresh the inbox before continuing.",
+          rows: [[inbox]],
+        };
+      } else {
+        const { taskId, friend, result, changes, selection } = detail;
+        const choose = (label: string, next: InboxAction) =>
+          button(label, { ...back, selection, action: next });
+        const status = detail.collectable
+          ? "Reply ready"
+          : detail.reason === "permission"
+            ? "Permission needed"
+            : detail.status;
+        const lines = [
+          `#${taskId} [${friend}] · ${status} · ${detail.runtime}`,
+          "Original request",
+          excerpt(detail.prompt, 260) || "Linked session",
+        ];
+        if (detail.followup) lines.push("Current task", excerpt(detail.followup, 180));
+        if (result) {
+          lines.push("Teammate report", excerpt(result, 460));
+          const tests = result
+            .split(/\r?\n/u)
+            .find((line) => /\b(tests?|checks?|typecheck|lint)\b/i.test(line));
+          if (tests && !lines.at(-1)?.includes(excerpt(tests, 120)))
+            lines.push("Reported checks · " + excerpt(tests, 120));
+        }
+        const choices = [];
+        if (action === "revision") {
+          if (detail.canRevise)
+            lines.push(
+              detail.editable
+                ? `Continue locally with gettomo resume ${taskId} "your changes" --edit`
+                : `Send a new DM with your instructions · resume #${taskId} <your changes>`,
+              "Sending starts a new turn. No revision has been sent yet.",
+            );
+        } else if (changes) {
+          lines.push(`Changed files (${changes.length})`);
+          const names = changes.map((file) => file.split(/[\\/]/u).at(-1) ?? "");
+          for (const [index, name] of names.slice(0, 5).entries()) {
+            const unique = names.indexOf(name) === names.lastIndexOf(name);
+            lines.push("· " + excerpt(name, 50) + (unique ? "" : ` (file ${index + 1})`));
+          }
+          if (changes.length > 5) lines.push(`… and ${changes.length - 5} more`);
+          lines.push(
+            `Local preview example · gettomo deliver preview ${taskId} --check "bun run check"`,
+          );
+        } else if (detail.reason === "permission") {
+          lines.push(`Review the pending permission in ${detail.runtime}.`);
+        } else if (detail.collectable) {
+          lines.push("Save the current reply without starting new work.");
+          choices.push(choose("Collect reply", "collect"));
+        } else if (detail.nextStep) {
+          lines.push(detail.nextStep);
+        } else if (detail.team) {
+          lines.push(
+            `Inspect the plan with gettomo task ${taskId}. Running gettomo resume ${taskId} can start team work.`,
+          );
+        }
+        if (detail.canRevise && action !== "revision") {
+          if (detail.editable && !changes) choices.push(choose("Review changes", "changes"));
+          choices.push(choose("Request revision", "revision"));
+        }
+        card = { text: lines.join("\n"), rows: [...(choices.length ? [choices] : []), [inbox]] };
+      }
+    } else if (state.view === "inbox") {
+      const projects = await execute(state.recent ? readRecentCards : readInboxCards);
       const items = projects.flatMap(({ project, tasks }) =>
         tasks.map((task) => ({ project, ...task })),
       );
@@ -119,11 +208,24 @@ export function makeActivityControl(execute: Execute, now = Date.now) {
       ]);
       card = {
         text: [
-          `Needs you (${items.length})`,
+          state.recent ? `Recent results · 24h (${items.length})` : `Needs you (${items.length})`,
           ...(notice ? [notice] : []),
-          ...(lines.length ? lines : ["Nothing needs your attention."]),
+          ...(lines.length
+            ? lines
+            : [state.recent ? "No recent results." : "Nothing needs your attention."]),
         ].join("\n"),
-        rows: [navigation(page, last)],
+        rows: [
+          ...selected.map(({ taskId, selection }) => [
+            button("View details #" + taskId, { ...state, page, selection, action: "details" }),
+          ]),
+          navigation(page, last, [
+            button(state.recent ? "Back to inbox" : "Recent results", {
+              view: "inbox",
+              page: 0,
+              recent: !state.recent,
+            }),
+          ]),
+        ],
       };
     } else {
       const find = state.view === "find";
@@ -168,7 +270,7 @@ export function makeActivityControl(execute: Execute, now = Date.now) {
           heading,
           ...(!find ? [summary] : []),
           ...(notice ? [notice] : []),
-          ...(selected.length ? selected.map(({ item }) => line(item)) : [empty]),
+          ...(selected.length ? selected.map(({ item }) => activityLine(item)) : [empty]),
         ].join("\n"),
         rows,
       };
@@ -201,7 +303,9 @@ export function makeActivityControl(execute: Execute, now = Date.now) {
           ? Promise.resolve(command.text)
           : render(
               channel,
-              { view: command.action === "inbox" ? "inbox" : "activity", page: 0 },
+              command.action === "inbox"
+                ? { view: "inbox", page: 0 }
+                : { view: "activity", page: 0 },
               authorized,
             ),
       );
@@ -232,12 +336,20 @@ export function makeActivityControl(execute: Execute, now = Date.now) {
             ? expired
             : render(
                 channel,
-                { view: inbox ? "inbox" : "activity", page: 0 },
+                inbox ? { view: "inbox", page: 0 } : { view: "activity", page: 0 },
                 authorized,
                 "Card refreshed. Choose an action again.",
               );
         let notice = "";
-        if ("watch" in entry.action && entry.action.watch) {
+        if (entry.action.view === "inbox") {
+          // Never replay a settlement, even if editing the message fails. Navigation
+          // tokens are retired on successful commit so a failed edit can be retried.
+          if ("action" in entry.action && entry.action.action === "collect") tokens.delete(token);
+          const epoch = generation;
+          const valid = () => generation === epoch && entry.expires > now() && authorized();
+          return render(channel, entry.action, valid);
+        }
+        if (entry.action.watch) {
           try {
             await execute(setActivityWatch({ ...entry.action.watch, authorized }));
           } catch (error) {

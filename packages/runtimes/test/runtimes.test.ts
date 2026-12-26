@@ -490,6 +490,27 @@ test("read-only terminal activity accepts intact v1 and v2 stores without migrat
   }
 });
 
+test("bridge scans and inbox reads can wait at the same scripted host gate", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gettomo-host-gate-"));
+  const scenarioPath = join(dir, "scenario.json");
+  const hold = scenarioPath + ".hold-host";
+  const runtime = makeScriptedRuntime(scenarioPath);
+  try {
+    writeFileSync(scenarioPath, JSON.stringify({ holdHost: true }));
+    writeFileSync(hold, "");
+    const readers = Promise.all([run(runtime.host()), run(runtime.host())]);
+    try {
+      expect(await Promise.race([readers, Bun.sleep(85).then(() => "held")])).toBe("held");
+    } finally {
+      unlinkSync(hold);
+    }
+    expect(await readers).toEqual(["scripted-host", "scripted-host"]);
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("read-only scripted Activity waits at a host gate without writing a ready marker", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gettomo-readonly-host-"));
   const scenarioPath = join(dir, "scenario.json");

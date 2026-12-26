@@ -624,7 +624,21 @@ for (const network of ["telegram", "discord"] as const) {
         expect(inbox["text"]).toContain("#" + task.id);
         expect(inbox["text"].toLowerCase()).toContain("permission");
         expect(inbox["text"]).not.toMatch(/private|activity-secret|PRIVATE-SESSION-MARKER/);
-        expect(buttons(inbox)).toHaveLength(1);
+        const detail = token(inbox, "View details #" + task.id);
+        await clickActivity(inbox, detail, 999);
+        expect(inbox["text"]).not.toContain("private login redirect");
+        if (tg) {
+          activityEditError = { status: 429, description: "Retry later" };
+          await clickActivity(inbox, detail);
+          expect(inbox["text"]).not.toContain("private login redirect");
+        }
+        await clickActivity(inbox, detail);
+        await until(() => inbox["text"].includes("private login redirect"));
+        expect(
+          buttons(inbox).some((b: Data) => (b["label"] ?? b["text"]) === "Collect reply"),
+        ).toBe(false);
+        await clickActivity(inbox, token(inbox, "Back to inbox"));
+        await until(() => inbox["text"].includes("Needs you"));
         writeFileSync(scenario, JSON.stringify({ sessions: [secretSession] }));
         const inboxText = inbox["text"];
         await clickActivity(inbox, token(inbox, "Refresh"), 999);
@@ -632,6 +646,34 @@ for (const network of ["telegram", "discord"] as const) {
         await clickActivity(inbox, token(inbox, "Refresh"));
         await until(() => inbox["text"].includes("Nothing needs your attention."));
         expect(inbox["text"]).not.toContain("#" + task.id);
+        const pending = (await run("ask", "max", "read queued reply", "--no-wait")).task;
+        const pendingId = String(pending.id);
+        await clickActivity(inbox, token(inbox, "Refresh"));
+        await until(() => inbox["text"].includes("#" + pendingId));
+        await clickActivity(inbox, token(inbox, "View details #" + pendingId));
+        await until(() => inbox["text"].includes("read queued reply"));
+        const staleCollect = token(inbox, "Collect reply");
+        writeFileSync(
+          scenario,
+          JSON.stringify({ sessions: [{ id: pending.agentId, permission: true }] }),
+        );
+        await clickActivity(inbox, staleCollect);
+        await until(() => inbox["text"].includes("could not be verified"));
+        expect((await run("task", pendingId)).task.status).toBe("running");
+        writeFileSync(scenario, JSON.stringify({ sessions: [secretSession] }));
+        await clickActivity(inbox, token(inbox, "Back to inbox"));
+        await until(() => inbox["text"].includes("Needs you"));
+        await clickActivity(inbox, token(inbox, "View details #" + pendingId));
+        await until(() => inbox["text"].includes("read queued reply"));
+        const collect = token(inbox, "Collect reply");
+        await clickActivity(inbox, collect, 999);
+        expect((await run("task", pendingId)).task.status).toBe("running");
+        await clickActivity(inbox, collect);
+        await until(() => inbox["text"].includes("Teammate report"));
+        expect((await run("task", pendingId)).task.status).toBe("completed");
+        const saved = inbox["text"];
+        await clickActivity(inbox, collect);
+        expect(inbox["text"]).toBe(saved);
         expect((await run("activity")).followedCount).toBe(0);
         emit(6010, "/tomo activity extra", undefined, 777, true);
         await until(() => posts.some((post) => post["text"].includes("direct message")));
@@ -703,11 +745,11 @@ for (const network of ["telegram", "discord"] as const) {
         }
         if (tg) {
           const hold = scenario + ".hold-host";
+          writeFileSync(hold, "");
           writeFileSync(
             scenario,
             JSON.stringify({ holdHost: true, faults: { inspect: "unavailable" } }),
           );
-          writeFileSync(hold, "");
           const answers = callbackAnswers.length;
           const sent = posts.length;
           try {

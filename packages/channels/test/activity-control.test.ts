@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import {
   FriendsError,
   readActivityCard,
-  readActivityInbox,
+  readInboxCards,
+  readRecentCards,
   type ActivityItem,
 } from "@gettomo/core";
 import {
@@ -121,7 +122,7 @@ test("Inbox pages stay read-only across refresh, resolution and disconnect", asy
     nextStep: "Review",
   }));
   const execute = (async (effect: unknown) => {
-    expect(effect).toBe(readActivityInbox);
+    expect(effect).toBe(readInboxCards);
     return [{ project: "billing", tasks }];
   }) as Execute;
   const control = makeActivityControl(execute);
@@ -138,15 +139,58 @@ test("Inbox pages stay read-only across refresh, resolution and disconnect", asy
   expect(second.card.text).toContain("billing");
   expect(second.card.text).toContain("#5");
   expect(second.card.text).not.toContain("#1");
-  expect(second.card.rows.flat().map((b) => b.label)).toEqual(["Refresh", "< Prev"]);
+  expect(second.card.rows.flat().map((b) => b.label)).toEqual([
+    "View details #5",
+    "Refresh",
+    "Recent results",
+    "< Prev",
+  ]);
   tasks.pop();
   const clamped = await click(second, "Refresh");
   expect(clamped.card.text).toContain("#1");
-  expect(clamped.card.rows.flat().map((b) => b.label)).toEqual(["Refresh"]);
+  expect(clamped.card.rows.at(-1)!.map((b) => b.label)).toEqual(["Refresh", "Recent results"]);
   control.clear();
   const restored = await click(clamped, "Refresh");
   expect(restored.card.text).toContain("Needs you (4)");
   expect(token(restored, "Refresh")).not.toBe(token(clamped, "Refresh"));
+});
+
+test("Inbox reviews edited files and directs revisions to the local CLI", async () => {
+  const selection = { taskId: 5, snapshot: "not for chat" };
+  const task = { taskId: 5, friend: "max", nextStep: "Review changes", selection };
+  const detail = {
+    ...task,
+    prompt: "Fix login",
+    runtime: "Rex",
+    status: "completed",
+    editable: true,
+    canRevise: true,
+    result: "Fix " + "x".repeat(500) + "\nTests passed",
+  };
+  const responses = [detail, { ...detail, changes: ["src/index.ts", "test/index.ts"] }, detail];
+  const execute = (async (program: unknown) => {
+    if (program === readInboxCards) return [];
+    if (program === readRecentCards) return [{ project: "billing", tasks: [task] }];
+    return responses.shift();
+  }) as Execute;
+  const control = makeActivityControl(execute);
+  let current = card(await control.open("dm", { action: "inbox" }, authorized));
+  current.commit("1");
+  const press = async (label: string) => {
+    current = card(await control.click("dm", "1", token(current, label), authorized));
+    current.commit("1");
+    expect(JSON.stringify(current.card)).not.toContain(selection.snapshot);
+    return current.card.text;
+  };
+  await press("Recent results");
+  expect(await press("View details #5")).toContain("Reported checks · Tests passed");
+  const preview = await press("Review changes");
+  expect(preview).toContain("index.ts (file 1)");
+  expect(preview).toContain("index.ts (file 2)");
+  expect(preview).not.toContain("src/");
+  expect(preview).toContain('gettomo deliver preview 5 --check "bun run check"');
+  expect(await press("Request revision")).toContain('gettomo resume 5 "your changes" --edit');
+  expect(responses).toHaveLength(0);
 });
 
 test("Activity retains only the most recent 256 tokens and clears them on disconnect", async () => {

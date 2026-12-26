@@ -31,7 +31,13 @@ import {
   type Turn,
 } from "./terminal-store.ts";
 import { fingerprint, profileScope } from "./terminal-worker.ts";
-import { createWorktree, sourceCheckout, verifyWorktree, type WorktreeRecord } from "./worktree.ts";
+import {
+  changedFiles,
+  createWorktree,
+  sourceCheckout,
+  verifyWorktree,
+  type WorktreeRecord,
+} from "./worktree.ts";
 
 interface Options {
   kind: TerminalHost;
@@ -356,6 +362,7 @@ export function makeTerminalRuntime({
         verifyWorktree(env, tree);
         return workspace(tree)!;
       }),
+    workspaceChanges: (tree) => use(() => changedFiles(env, tree)),
     awaitTurn: (agent, timeout, message) =>
       use(async (s): Promise<TurnOutcome> => {
         const deadline = Date.now() + timeout;

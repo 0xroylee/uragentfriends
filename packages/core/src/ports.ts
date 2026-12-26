@@ -333,6 +333,10 @@ export class AgentRuntime extends Context.Service<
      * Fails with `blocked` for a missing or replaced worktree. Omitted without editing support.
      */
     readonly verifyWorkspace?: (agentId: string) => Effect.Effect<Workspace, FriendsError>;
+    /** Read changed file names in a verified editable workspace without preparing a delivery. */
+    readonly workspaceChanges?: (
+      workspace: Workspace,
+    ) => Effect.Effect<readonly string[], FriendsError>;
   }
 >()("@gettomo/core/AgentRuntime") {}
 

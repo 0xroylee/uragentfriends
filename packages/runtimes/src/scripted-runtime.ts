@@ -258,8 +258,15 @@ export const makeScriptedRuntime = (
   const mutate = <A>(body: (handle: Database, current: Scenario) => Promise<A> | A) =>
     options?.readonly ? Effect.fail(fail("rejected", "Scripted runtime is read-only.")) : run(body);
   const gate = async (stage: "start" | "host" | `worker-${string}`) => {
-    if (!options?.readonly)
-      writeFileSync(scenarioPath + "." + stage + "-ready", "", { flag: "wx", mode: 0o600 });
+    if (!options?.readonly) {
+      try {
+        writeFileSync(scenarioPath + "." + stage + "-ready", "", { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        // A background scan and a card refresh can observe the same held host.
+        // Start and worker markers still reject a second dispatch.
+        if (stage !== "host" || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    }
     const deadline = Date.now() + 10000;
     while (existsSync(scenarioPath + ".hold-" + stage)) {
       if (Date.now() >= deadline) throw fail("rejected", "scripted " + stage + " gate timed out");

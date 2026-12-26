@@ -1,6 +1,9 @@
 import { Effect } from "effect";
 import { recoverUnreadableSession, sessionBlockerKind, verifiedSessionTask } from "./directory.ts";
 import { failWith, type FriendsError } from "./errors.ts";
+import { awaitTask } from "./dispatch.ts";
+import { deliverable } from "./threads.ts";
+import { stripAssignmentBlocks } from "./prompts.ts";
 import { nameProblem, runtimeLabel, sessionRuntime, type LiveSession, type Task } from "./model.ts";
 import { coordinatorPlanState } from "./plans.ts";
 import { AgentRuntime, HostEnv, Ledger } from "./ports.ts";
@@ -118,6 +121,8 @@ interface ActivityEntry {
   readonly followed: boolean;
   readonly handle: ActivityWatchHandle;
   readonly projectPath: string | null;
+  readonly observedAt: string | null;
+  readonly editable: boolean;
 }
 
 type ActivityView = "watchlist" | "find" | "inbox";
@@ -125,13 +130,17 @@ type ActivityView = "watchlist" | "find" | "inbox";
 const recentEnough = (now: number, updatedAt: string) =>
   now - Date.parse(updatedAt) < RECENTLY_FINISHED_WINDOW_MS;
 
-const scanActivity = (view: ActivityView) =>
+const scanActivity = (view: ActivityView, taskId?: number) =>
   Effect.gen(function* () {
     const ledger = yield* Ledger;
     const runtime = yield* AgentRuntime;
     const { now } = yield* HostEnv;
     const label = runtimeLabel(runtime.name);
-    const sessionIds = yield* ledger.listSessionIds();
+    if (taskId !== undefined) yield* ledger.conversation(taskId);
+    const sessionIds =
+      taskId === undefined
+        ? yield* ledger.listSessionIds()
+        : [(yield* ledger.getTask(taskId)).agentId];
     const [host, sessions] = yield* discoveryTimeout(
       Effect.gen(function* () {
         const activeHost = yield* runtime.host();
@@ -222,6 +231,8 @@ const scanActivity = (view: ActivityView) =>
         item,
         followed,
         projectPath: live?.workspace?.source ?? live?.cwd ?? null,
+        observedAt: live?.updatedAt ?? null,
+        editable: !!live?.workspace,
         handle: {
           host,
           agentId,
@@ -239,10 +250,11 @@ const scanActivity = (view: ActivityView) =>
     return { label, rows };
   });
 
-const activity = (view: ActivityView) =>
+const activity = (view: ActivityView, taskId?: number) =>
   Ledger.use((ledger) => {
     const reader = ledger.readOnly?.();
-    return reader ? Effect.provide(scanActivity(view), reader) : scanActivity(view);
+    const scan = scanActivity(view, taskId);
+    return reader ? Effect.provide(scan, reader) : scan;
   });
 
 export const readActivity = Effect.map(
@@ -307,31 +319,143 @@ const projectBasename = (path: string | null) => {
   return name ? Array.from(name).slice(0, 64).join("") : "Unknown project";
 };
 
-// Only the display label and the action needed cross the chat boundary.
-export const readActivityInbox = Effect.map(activity("inbox"), ({ rows }) => {
-  const projects = new Map<string | null, { taskId: number; friend: string; nextStep: string }[]>();
-  // Include quiet projects when assigning labels so clearing a blocker doesn't rename its peers.
-  const names = new Map<string, Set<string | null>>();
-  for (const { item, projectPath } of rows) {
-    const path = projectPath?.replace(/[\\/]+$/u, "") || null;
-    const name = projectBasename(path);
-    const paths = names.get(name) ?? new Set<string | null>();
-    paths.add(path);
-    names.set(name, paths);
-    if (item.group !== "needs-you" && item.reason !== "uncollected") continue;
-    const nextStep = inboxNextSteps[item.reason]?.(item.taskId);
-    if (!nextStep) continue;
-    const tasks = projects.get(path) ?? [];
-    if (!projects.has(path)) projects.set(path, tasks);
-    tasks.push({ taskId: item.taskId, friend: item.friend, nextStep });
-  }
-  const labels = new Map<string | null, string>();
-  for (const [name, paths] of names)
-    [...paths].toSorted().forEach((path, index) => {
-      labels.set(path, paths.size === 1 ? name : `${name} (${index + 1})`);
-    });
-  return Array.from(projects, ([path, tasks]) => ({ project: labels.get(path)!, tasks }));
+// Only the channel's in-memory callback map holds the selection. Never send it to chat.
+export interface InboxSelection {
+  readonly taskId: number;
+  readonly snapshot: string;
+}
+
+const selection = (row: ActivityEntry): InboxSelection => ({
+  taskId: row.item.taskId,
+  snapshot: JSON.stringify(row),
 });
+
+interface InboxRow {
+  taskId: number;
+  friend: string;
+  nextStep: string;
+  selection: InboxSelection;
+}
+
+const inboxCards = (recent: boolean) =>
+  Effect.map(activity("inbox"), ({ rows }) => {
+    const projects = new Map<string | null, InboxRow[]>();
+    // Include quiet projects when assigning labels so clearing a blocker doesn't rename its peers.
+    const names = new Map<string, Set<string | null>>();
+    for (const row of rows) {
+      const { item, projectPath } = row;
+      const path = projectPath?.replace(/[\\/]+$/u, "") || null;
+      const name = projectBasename(path);
+      const paths = names.get(name) ?? new Set<string | null>();
+      paths.add(path);
+      names.set(name, paths);
+      if (
+        recent
+          ? item.group !== "recently-finished"
+          : item.group !== "needs-you" && item.reason !== "uncollected"
+      )
+        continue;
+      const nextStep = recent
+        ? row.editable
+          ? "Review changes"
+          : "Completed"
+        : inboxNextSteps[item.reason]?.(item.taskId);
+      if (!nextStep) continue;
+      const tasks = projects.get(path) ?? [];
+      if (!projects.has(path)) projects.set(path, tasks);
+      tasks.push({ taskId: item.taskId, friend: item.friend, nextStep, selection: selection(row) });
+    }
+    const labels = new Map<string | null, string>();
+    for (const [name, paths] of names)
+      [...paths].toSorted().forEach((path, index) => {
+        labels.set(path, paths.size === 1 ? name : `${name} (${index + 1})`);
+      });
+    return Array.from(projects, ([path, tasks]) => ({ project: labels.get(path)!, tasks }));
+  });
+
+export const readInboxCards = inboxCards(false);
+export const readRecentCards = inboxCards(true);
+export const readActivityInbox = Effect.map(readInboxCards, (groups) =>
+  groups.map(({ project, tasks }) => ({
+    project,
+    tasks: tasks.map(({ taskId, friend, nextStep }) => ({ taskId, friend, nextStep })),
+  })),
+);
+
+export type InboxAction = "details" | "collect" | "changes" | "revision";
+
+export const inboxDetail = (ref: InboxSelection, action: InboxAction, authorized: () => boolean) =>
+  Effect.gen(function* () {
+    const ledger = yield* Ledger;
+    const runtime = yield* AgentRuntime;
+    const { rows } = yield* activity("inbox", ref.taskId);
+    let row = rows[0];
+    if (!row || selection(row).snapshot !== ref.snapshot || !authorized())
+      return yield* sessionChanged();
+    const { item, handle } = row;
+    const { root } = yield* ledger.conversation(ref.taskId);
+    let task = yield* ledger.getTask(ref.taskId);
+    if (
+      item.taskId !== ref.taskId ||
+      task.agentId !== handle.agentId ||
+      task.host !== handle.host ||
+      task.friend !== item.friend ||
+      task.updatedAt !== item.updatedAt ||
+      task.status !== item.taskStatus
+    )
+      return yield* sessionChanged();
+    const receipt = yield* ledger.receipt(task.requestScope, task.requestId);
+    const collectable =
+      item.reason === "uncollected" &&
+      task.kind !== "attached" &&
+      receipt?.status === "delivered" &&
+      receipt.agentId === task.agentId &&
+      receipt.taskId === task.id;
+    if (action === "collect") {
+      if (!collectable || !authorized()) return yield* sessionChanged();
+      // resume() can dispatch assignments and synthesis. Only settle this one delivered message.
+      task = yield* awaitTask(task, 1500, undefined, { authorized, messageId: receipt.messageId });
+      if (task.agentId !== handle.agentId || task.host !== handle.host)
+        return yield* sessionChanged();
+      row = (yield* activity("inbox", task.id)).rows[0];
+      if (
+        !row ||
+        row.item.taskId !== task.id ||
+        row.item.updatedAt !== task.updatedAt ||
+        row.handle.host !== handle.host ||
+        row.handle.agentId !== handle.agentId
+      )
+        return yield* sessionChanged();
+    }
+    let changes: readonly string[] | undefined;
+    if (action === "changes") {
+      if (!row.editable || !runtime.workspaceChanges) return yield* sessionChanged();
+      const { workspace } = yield* deliverable(task.id);
+      changes = yield* runtime.workspaceChanges(workspace);
+    }
+    if (!authorized()) return yield* sessionChanged();
+    return {
+      taskId: task.id,
+      friend: task.friend,
+      runtime: item.runtimeLabel,
+      prompt: root.prompt,
+      followup: root.id === task.id ? null : task.prompt,
+      selection: selection(row),
+      status: task.status,
+      reason: row.item.reason,
+      result: task.result ? stripAssignmentBlocks(task.result) : null,
+      nextStep: inboxNextSteps[row.item.reason]?.(task.id),
+      collectable: collectable && row.item.reason === "uncollected",
+      editable: row.editable,
+      changes,
+      team: isCoordinatorTurn(task),
+      canRevise:
+        task.status === "completed" &&
+        (task.kind === "direct" || task.kind === "followup") &&
+        (row.item.liveStatus === "idle" || row.item.liveStatus === "closed") &&
+        receipt?.status === "delivered",
+    };
+  });
 
 const sessionChanged = () => failWith("conflict", "Session link or host changed.");
 
