@@ -8,6 +8,7 @@ import {
   type Environment,
 } from "@gettomo/platform";
 import { problem } from "./terminal-host.ts";
+import { exclusionReason } from "./delivery.ts";
 
 /** A Git worktree owned by one editable session. Recorded only after Git created it. */
 export interface WorktreeRecord {
@@ -113,6 +114,33 @@ export function createWorktree(
   const id = added === null ? null : identity(path);
   if (!id) throw problem("unavailable", "Git could not create " + path + ". Nothing was sent.");
   return { path, identity: id };
+}
+
+/** Show tracked changes against the original base plus non-ignored new files. */
+export function changedFiles(env: Environment, { path, base }: { path: string; base: string }) {
+  const tracked = git(env, path, [
+    "--no-optional-locks",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--name-only",
+    "-z",
+    base,
+    "--",
+  ]);
+  const added = git(env, path, [
+    "--no-optional-locks",
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+  ]);
+  if (tracked === null || added === null)
+    throw problem("unavailable", "Cannot read changed files.");
+  return [
+    ...new Set((tracked + added).split("\0").filter((file) => file && !exclusionReason(file))),
+  ];
 }
 
 /** Refuse a missing, replaced, moved or unregistered worktree. Never repair it. */

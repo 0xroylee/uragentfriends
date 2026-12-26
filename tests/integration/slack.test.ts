@@ -3131,26 +3131,75 @@ slackTest(
       expect(text).toContain("#" + task.id);
     for (const task of [active, done]) expect(text).not.toContain("#" + task.id);
     expect(JSON.stringify(card)).not.toMatch(/SECRET|private|unlinked|Follow|Find sessions/);
-    s.setScenario({
-      sessions: [
-        activeSession,
-        ready,
-        { id: permission.agentId, status: "running" },
-        { id: blocked.agentId, status: "running", cwd: "/private/accounts" },
-        { id: unavailable.agentId, status: "unavailable", cwd: "C:\\private\\accounts\\" },
-      ],
-    });
-    click(card, "allow");
-    await until(() => edits.length > 0);
-    const refreshed = edits.at(-1)!["text"]!;
+    const press = async (label: string, repeat = false) => {
+      const rendered = edits.at(-1) ?? card;
+      const buttons = JSON.parse(rendered["blocks"]!)
+        .filter((b: any) => b.type === "actions")
+        .flatMap((b: any) => b.elements);
+      const button = buttons.find((b: any) => b.text.text === label);
+      expect(button, label).toBeDefined();
+      const before = edits.length;
+      const send = () => click(card, "allow", { actions: [button] });
+      send();
+      if (repeat) send();
+      await until(() => edits.length > before);
+      return edits.at(-1)!["text"]!;
+    };
+    expect(await press("View details #" + permission.id)).toContain("SECRET permission");
+    expect(edits.at(-1)!["blocks"]).not.toMatch(/Collect reply|Approve/);
+    await press("Back to inbox");
+    const remaining = [
+      activeSession,
+      ready,
+      { id: permission.agentId, status: "running" },
+      { id: blocked.agentId, status: "running", cwd: "/private/accounts" },
+      { id: unavailable.agentId, status: "unavailable", cwd: "C:\\private\\accounts\\" },
+    ];
+    s.setScenario({ sessions: remaining });
+    const refreshed = await press("Refresh");
     expect(refreshed).toContain("Needs you (2)");
     expect(refreshed).toContain("accounts (2)");
     expect(refreshed).not.toContain("accounts (1)");
     expect(refreshed).toContain("#" + reply.id);
     expect(refreshed).not.toContain("#" + permission.id);
     expect(refreshed).not.toContain("#" + blocked.id);
+    expect(await press("View details #" + reply.id)).toContain("SECRET reply");
+    expect(s.json(["task", String(reply.id)]).task.status).toBe("running");
+    s.setScenario({ sessions: remaining, faults: { await: "error" } });
+    expect(await press("Collect reply")).toContain("could not be verified");
+    expect(s.json(["task", String(reply.id)]).task.status).toBe("running");
+    s.setScenario({ sessions: remaining });
+    await press("Back to inbox");
+    await press("View details #" + reply.id);
+    expect(await press("Collect reply", true)).toContain("Private result");
+    expect(s.json(["task", String(reply.id)]).task.status).toBe("completed");
+    expect(await press("Request revision")).toContain("resume #" + reply.id);
+    s.setScenario({ sessions: remaining.filter((row) => row.id !== reply.agentId) });
+    expect(await press("Back to inbox")).toContain("Needs you (1)");
+    expect(await press("Recent results")).toContain("#" + done.id);
+    expect(await press("View details #" + done.id)).toContain("SECRET completed");
     expect(s.json(["activity"]).followedCount).toBe(0);
     expect(s.state()).toMatchObject({ messages, inspected, answers });
+    await press("Back to results");
+    s.setScenario({
+      sessions: remaining.filter((row) => row.id !== reply.agentId),
+      replies: [{ match: "", text: COORDINATOR_REPLY }],
+    });
+    const lead = s.json(["ask", "@engineering", "Investigate login", "--no-wait"]).task;
+    const beforeTeam = s.state().messages;
+    await press("Back to inbox");
+    await press("View details #" + lead.id);
+    const plan = await press("Collect reply");
+    expect(plan).toContain("can start team work");
+    expect(plan).not.toContain("friends-assignments");
+    expect(s.state().messages).toEqual(beforeTeam);
+    s.setScenario({});
+    emit({ ts: "988.1", channel: "D11", text: "resume #" + reply.id + " Add a regression test" });
+    await until(() => s.state().messages.length > beforeTeam.length);
+    expect(s.state().messages.at(-1)).toMatchObject({
+      agent_id: reply.agentId,
+      prompt: "Add a regression test",
+    });
     emit({ ts: "989.1", channel: "D11", text: "/inbox retained" });
     await until(() =>
       s.state().messages.some((turn) => turn.prompt.includes("custom marker retained")),

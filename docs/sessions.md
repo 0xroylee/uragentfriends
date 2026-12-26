@@ -16,9 +16,22 @@ Project · storefront
 #19 [alex] · Collect reply with gettomo resume 19.
 ```
 
-Choose **Refresh** to check again. Resolved items disappear and longer lists have page controls. The card includes permission requests, errors, blocked work, uncertain deliveries and replies awaiting collection. Opening or refreshing it never sends a prompt, approves a tool, collects a reply or changes your watchlist. Running the suggested command separately can advance team work.
+Choose **Refresh** to check again. Resolved items disappear and longer lists have page controls. The card includes permission requests, errors, blocked work, uncertain deliveries and replies awaiting collection. **Recent results** shows the latest completed turns from the past 24 hours separately.
 
-The inbox uses verified GetTomo session links. It shows project folder names, task numbers and teammate names while keeping full paths, prompts and replies out of chat. Sessions with no project information appear under **Unknown project**. Use `gettomo inbox --all` locally to check live sessions you haven't linked. Use `/tomo activity` to manage your watchlist. A custom `/inbox` command still runs its configured prompt.
+The lists show project folder names, task numbers and teammates for verified GetTomo session links. Sessions with no project information appear under **Unknown project**. Use `gettomo inbox --all` locally to check live sessions you haven't linked. Use `/tomo activity` to manage your watchlist. A custom `/inbox` command still runs its configured prompt.
+
+### Review one task
+
+**View details** sends excerpts of the original request, current task and available reply to your chat provider. They may contain private project information, even for a task started locally. Open details only in a DM you trust. The card shows teammate-reported checks when available. GetTomo does not run tests from the card.
+
+| Action | What happens |
+| --- | --- |
+| **Collect reply** | Saves just the selected, delivered turn's completed response. A team plan may still need `gettomo resume <id>` locally to start assignments or synthesis. |
+| **Review changes** | For a completed editable session, lists up to five filenames from the verified worktree, excluding ignored new files and private delivery exclusions. For a full local preview use `gettomo deliver preview <id> --check "bun run check"` with your project's check command. |
+| **Request revision** | Shows how to send a new top-level DM such as `resume #19 Include a regression test`. Editable sessions require a local `gettomo resume 19 "Include a regression test" --edit`. Only sending that follow-up starts a new turn. |
+| Permission or failure | Review permissions in your runtime. Inspect errors locally with `gettomo task <id>` before deciding whether to retry. |
+
+Buttons expire after 30 minutes or a bridge restart. If a turn changed or a collection could not be confirmed, reopen the inbox and check **Recent results**. Inbox buttons never dispatch work, approve tools, publish changes or change your watchlist.
 
 ## From a terminal
 
