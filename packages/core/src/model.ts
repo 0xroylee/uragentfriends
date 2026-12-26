@@ -116,6 +116,8 @@ export interface FriendConfig {
   readonly preset: FriendPreset;
   /** `provider/model`, for example `claude/claude-opus-5-5`. Applies to new sessions only. */
   readonly model: string;
+  /** Original selector for an aliased Bot binding. */
+  readonly requestedModel?: string | undefined;
   readonly description: string;
   readonly avatar?: string | undefined;
   readonly createdAt: string;
@@ -161,15 +163,16 @@ export const taskKinds = [
 ] as const;
 export type TaskKind = (typeof taskKinds)[number];
 
-export const taskStatuses = [
-  "dispatching",
-  "running",
-  "completed",
-  "failed",
-  "uncertain",
-  "needs-attention",
-] as const;
-export type TaskStatus = (typeof taskStatuses)[number];
+export const status = {
+  dispatching: "dispatching",
+  running: "running",
+  completed: "completed",
+  failed: "failed",
+  uncertain: "uncertain",
+  needsAttention: "needs-attention",
+} as const;
+export type TaskStatus = (typeof status)[keyof typeof status];
+export const taskStatuses = Object.values(status);
 
 export type SessionMode = "new" | "existing";
 
@@ -416,8 +419,14 @@ export const ADAPTER_REQUEST_PREFIXES = [
   "daemon:",
   "panel:",
   "sdk:",
+  "space:",
   "mcp:",
 ] as const;
+
+export const isSdkSpacePrefix = (value: string): boolean => /^space:[0-9a-f]{32}:$/.test(value);
+
+export const isSdkSpaceScope = (scope: string): boolean =>
+  isSdkSpacePrefix(scope.slice(0, scope.lastIndexOf(":") + 1));
 
 export const taskOrigin = (requestId: string): string =>
   ADAPTER_REQUEST_PREFIXES.find((prefix) => requestId.startsWith(prefix))?.slice(0, -1) ?? "local";

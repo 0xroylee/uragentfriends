@@ -401,11 +401,18 @@ export function output(
           throw error;
       }
     },
-    direct: async (owner: string, text: string) => {
+    direct: async (owner: string, text: string, authorized?: () => boolean) => {
+      if (owner !== p.owner || (authorized && !authorized())) return;
       const id = tg ? owner : await dmChannel();
       await post("D" + id, text, () => {
+        if (authorized) return authorized();
         const now = s.current();
-        return now?.id === p.id && now.owner === owner && now.briefing === p.briefing;
+        return (
+          now?.id === p.id &&
+          now.owner === owner &&
+          now.briefing === p.briefing &&
+          now.briefingSpace === p.briefingSpace
+        );
       });
     },
   };

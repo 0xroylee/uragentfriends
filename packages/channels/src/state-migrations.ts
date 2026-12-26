@@ -617,6 +617,22 @@ CREATE INDEX chat_cards ON chat_turns(card_stamp) WHERE card_stamp IS NOT NULL;`
 export const latestChannelVersion = (network: Network) =>
   network === "discord" ? 13 : network === "slack" ? 7 : 6;
 
+// Install only on first use, after migration. Previous CLIs accept the current
+// version and write pairing.briefing even for "off". Honor those writes too.
+export function enableSpaceBriefings(db: Database) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS space_briefings(
+      pairing TEXT NOT NULL, scope TEXT NOT NULL, time TEXT, lastBriefing TEXT,
+      PRIMARY KEY(pairing,scope)
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS active_space_briefing
+      ON space_briefings(pairing) WHERE time IS NOT NULL;
+    CREATE TRIGGER IF NOT EXISTS reset_space_briefing AFTER UPDATE OF briefing ON pairing
+      BEGIN UPDATE space_briefings SET time=NULL WHERE pairing=OLD.id AND time IS NOT NULL; END;
+    CREATE TRIGGER IF NOT EXISTS forget_space_briefings AFTER DELETE ON pairing
+      BEGIN DELETE FROM space_briefings WHERE pairing=OLD.id; END;`);
+}
+
 export function migrateChannelStore(db: Database, network: Network) {
   const latest = latestChannelVersion(network);
   db.transaction(() => {

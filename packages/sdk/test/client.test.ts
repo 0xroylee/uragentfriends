@@ -1,8 +1,10 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, expectTypeOf, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTomoClient, TomoError } from "../src/index.ts";
+import { rpcMethod } from "../src/choices.ts";
+import { createRpcClient } from "../src/client.ts";
+import { createTomoClient, preset, status, TomoError } from "../src/index.ts";
 
 const tempDirs: string[] = [];
 
@@ -18,6 +20,121 @@ const writeMockWorker = (scriptBody: string): { dir: string; scriptPath: string 
   chmodSync(scriptPath, 0o755);
   return { dir, scriptPath };
 };
+
+describe("Space RPC client", () => {
+  test("serializes the Space methods in order and rejects invalid local choices", async () => {
+    type BotInput = Parameters<ReturnType<typeof createRpcClient>["ensureBot"]>[0];
+    const bot = { name: "alex", model: "test/model", preset: preset.manager } satisfies BotInput;
+    const invalidBot = { ...bot, preset: preset.custom } as const;
+    expectTypeOf<typeof invalidBot>().not.toExtend<BotInput>();
+    expectTypeOf<typeof bot & { role: string }>().not.toExtend<BotInput>();
+    expectTypeOf<{ name: string; model: string; role: string }>().toExtend<BotInput>();
+
+    const { dir, scriptPath } = writeMockWorker(`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const results = ${JSON.stringify({
+        [rpcMethod.ensureBot]: { name: bot.name },
+        [rpcMethod.spaceAsk]: { task: { id: 1, status: status.running } },
+        [rpcMethod.spaceResume]: { task: { id: 1, status: status.completed } },
+        [rpcMethod.spaceThread]: { rootId: 1 },
+        [rpcMethod.spaceBriefing]: { asOf: "2026-12-26T00:00:00Z" },
+      })};
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        appendFileSync("calls", JSON.stringify({ id, method, params }) + "\\n");
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result: results[method] }) + "\\n");
+      }
+    `);
+    const client = createRpcClient({ cwd: dir, command: [process.execPath, scriptPath] });
+    const ask = {
+      threadId: "review",
+      groupId: "run",
+      target: bot.name,
+      requestId: "coverage",
+      prompt: "Review coverage",
+      wait: false,
+      timeoutMs: 1_000,
+    };
+    const collect = { taskId: 1, timeoutMs: 1_000 };
+    try {
+      await expect(client.ensureBot(invalidBot as unknown as BotInput)).rejects.toMatchObject({
+        code: "invalid",
+      });
+      await expect(
+        client.ensureBot({ ...bot, role: "Review coverage" } as never),
+      ).rejects.toMatchObject({
+        code: "usage",
+      });
+      await expect(
+        client.ensureBot({ name: bot.name, model: bot.model } as never),
+      ).rejects.toMatchObject({
+        code: "usage",
+      });
+      await expect(
+        client.spaceResume({ ...collect, prompt: ask.prompt } as never),
+      ).rejects.toMatchObject({
+        code: "usage",
+      });
+      await expect(client.spaceAsk({ ...ask, timeoutMs: 0 })).rejects.toMatchObject({
+        code: "invalid",
+      });
+      const [ensured, started, completed, thread, briefing] = await Promise.all([
+        client.ensureBot(bot),
+        client.spaceAsk(ask),
+        client.spaceResume(collect),
+        client.spaceThread({ taskId: 1 }),
+        client.spaceBriefing({}),
+      ]);
+      expect(ensured.name).toBe(bot.name);
+      expect(started.task.status).toBe(status.running);
+      expect(completed.task.status).toBe(status.completed);
+      expect(thread.rootId).toBe(completed.task.id);
+      expect(briefing.asOf).toBe("2026-12-26T00:00:00Z");
+      const calls: unknown[] = readFileSync(join(dir, "calls"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(calls).toEqual([
+        { id: 1, method: rpcMethod.ensureBot, params: bot },
+        { id: 2, method: rpcMethod.spaceAsk, params: ask },
+        { id: 3, method: rpcMethod.spaceResume, params: collect },
+        { id: 4, method: rpcMethod.spaceThread, params: { taskId: 1 } },
+        { id: 5, method: rpcMethod.spaceBriefing, params: {} },
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("distinguishes a written send from queued work and a collect-only interruption", async () => {
+    for (const method of [rpcMethod.spaceAsk, rpcMethod.spaceResume]) {
+      const { dir, scriptPath } = writeMockWorker(
+        `process.stdin.once("data", () => process.exit(1));`,
+      );
+      const client = createRpcClient({ cwd: dir, command: [process.execPath, scriptPath] });
+      try {
+        const active =
+          method === rpcMethod.spaceAsk
+            ? client.spaceAsk({
+                threadId: "review",
+                target: "alex",
+                requestId: "coverage",
+                prompt: "Review coverage",
+              })
+            : client.spaceResume({ taskId: 1 });
+        await Promise.all([
+          expect(active).rejects.toMatchObject({
+            code: method === rpcMethod.spaceAsk ? "uncertain" : "unavailable",
+          }),
+          expect(client.spaceBriefing({})).rejects.toMatchObject({ code: "unavailable" }),
+        ]);
+      } finally {
+        await client.close();
+      }
+    }
+  });
+});
 
 describe("createTomoClient", () => {
   test("rejects extra keys and non-objects before writing", async () => {

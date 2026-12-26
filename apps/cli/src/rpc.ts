@@ -1,6 +1,12 @@
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { createPrivateDatabaseFile, isSqliteBusy, openExistingDatabase } from "@gettomo/platform";
+import {
+  createPrivateDatabaseFile,
+  isSqliteBusy,
+  openExistingDatabase,
+  sdkSpacePrefix,
+} from "@gettomo/platform";
 import { sanitizeThreadContext } from "@gettomo/channels";
 import {
   AgentRuntime,
@@ -16,8 +22,11 @@ import {
   Ledger,
   HostEnv,
   isGroupTarget,
+  isPresetId,
   nameProblem,
   runtimeLabel,
+  spaceBriefing,
+  status,
   stripAssignmentBlocks,
   type Task,
   type ThreadContextMessage,
@@ -458,7 +467,7 @@ const checkRpcVisibility = (
   root: Task,
   agentIds: readonly string[],
   allowUnlinkedLocal: boolean,
-  allowMissing: boolean,
+  allowMissing: boolean | "space",
 ) =>
   Effect.gen(function* () {
     const directory = yield* inspectWorkspaceSessions;
@@ -472,6 +481,7 @@ const checkRpcVisibility = (
     const allowed = allowUnlinkedLocal ? localIds : visibleIds;
     if (
       !agentIds.some((id) => allowed.has(id)) &&
+      allowMissing !== "space" &&
       (!allowMissing || !(yield* provenance(root.requestScope, root.requestId, false)))
     )
       return yield* failWith("conflict", "Session no longer visible in this workspace.");
@@ -561,6 +571,279 @@ const ASK_KEYS = new Set([
 const RESUME_KEYS = new Set(["taskId", "prompt", "requestId", "wait", "timeoutMs", "limit"]);
 const TASK_ONLY_KEYS = new Set(["taskId"]);
 const EMPTY_KEYS = new Set<string>();
+const SPACE_RPC = {
+  ensureBot: "ensureBot",
+  ask: "spaceAsk",
+  resume: "spaceResume",
+  thread: "spaceThread",
+  briefing: "spaceBriefing",
+} as const;
+const SPACE_METHODS: ReadonlySet<string> = new Set(Object.values(SPACE_RPC));
+const ENSURE_BOT_KEYS = new Set(["name", "model", "preset", "role", "description"]);
+const SPACE_ASK_KEYS = new Set([
+  "threadId",
+  "groupId",
+  "target",
+  "requestId",
+  "prompt",
+  "wait",
+  "timeoutMs",
+]);
+const SPACE_RESUME_KEYS = new Set(["taskId", "wait", "timeoutMs"]);
+const HASH = /^[0-9a-f]{32}$/u;
+
+const spaceHash = (value: unknown) =>
+  createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+
+const parseSpaceId = (raw: unknown, field: string): string => {
+  if (typeof raw !== "string" || raw.trim() === "" || /\p{Cc}/u.test(raw))
+    throw new RpcParamError("invalid", `${field} must be a non-empty identifier.`);
+  return raw;
+};
+
+const parseBotName = (raw: unknown): string => {
+  if (typeof raw !== "string" || nameProblem("friend", raw) !== null)
+    throw new RpcParamError("invalid", "Invalid Bot name.", "invalid_target");
+  return raw;
+};
+
+const pinSpace = (hostPin: { current: string | undefined }, deadlineMs: number) =>
+  boundedVisibility(
+    Effect.gen(function* () {
+      const { runtime, runtimeHost } = yield* requirePinnedHost(hostPin);
+      const { cwd } = yield* HostEnv;
+      const prefix = yield* Effect.try({
+        try: () => sdkSpacePrefix(cwd, runtime.name, runtimeHost),
+        catch: () =>
+          new FriendsError({
+            code: "conflict",
+            message: "Session no longer visible in this workspace.",
+          }),
+      });
+      return { prefix, host: runtimeHost };
+    }),
+    deadlineMs,
+  );
+
+type SpacePin = Effect.Success<ReturnType<typeof pinSpace>>;
+type Conversation = Effect.Success<ReturnType<typeof Ledger.Service.conversation>>;
+
+const redactSpaceTurnReport = (report: TurnReport) => {
+  const safe = redactTurnReport(report);
+  if (safe.task.status !== status.needsAttention) return safe;
+  return {
+    ...safe,
+    task: {
+      ...safe.task,
+      error: "Runtime needs attention. Check the runtime for permission requests.",
+    },
+  };
+};
+
+const checkSpaceConversation = ({ root, tasks }: Conversation, space: SpacePin) =>
+  Effect.gen(function* () {
+    const scope = root.requestScope;
+    if (!scope.startsWith(space.prefix) || !HASH.test(scope.slice(space.prefix.length)))
+      return yield* failWith("not-found", "Space operation was not found.");
+    if (
+      root.kind !== "direct" ||
+      root.sessionMode !== "new" ||
+      root.target !== root.friend ||
+      isGroupTarget(root.target) ||
+      tasks.some(
+        (task, index) =>
+          task.requestScope !== scope ||
+          !task.requestId.startsWith(`${scope}:`) ||
+          !HASH.test(task.requestId.slice(scope.length + 1)) ||
+          task.host !== space.host ||
+          task.target !== root.target ||
+          task.friend !== root.friend ||
+          task.agentId !== root.agentId ||
+          (index > 0 &&
+            (task.parentId !== tasks[index - 1]?.id ||
+              task.kind !== "followup" ||
+              task.sessionMode !== "existing")),
+      )
+    )
+      return yield* failWith("blocked", "Space thread binding is inconsistent.");
+  });
+
+const spaceVisibility = (task: Task, root: Task, deadlineMs: number, continuing: boolean) =>
+  boundedVisibility(
+    Effect.gen(function* () {
+      const unconfirmed = task.status === status.dispatching || task.status === status.uncertain;
+      const missing = !continuing && (unconfirmed || root.status === status.failed);
+      const directory = yield* checkRpcVisibility(
+        root,
+        [task.agentId],
+        !continuing && unconfirmed,
+        missing ? "space" : false,
+      );
+      const runtime = yield* AgentRuntime;
+      if (runtime.editing && directory.localIds.has(task.agentId)) {
+        const live = yield* runtime.inspect(task.agentId);
+        if (!live || (live.cwd !== undefined && live.cwd !== (yield* HostEnv).cwd))
+          return yield* failWith("conflict", "Session no longer visible in this workspace.");
+        if (live.access === "edit" || live.workspace !== undefined)
+          return yield* failWith(
+            "conflict",
+            "Session access mismatch; RPC supports read-only sessions only.",
+          );
+      }
+    }),
+    deadlineMs,
+  );
+
+const collectSpace = (
+  task: Task,
+  root: Task,
+  wait: boolean,
+  timeoutMs: number,
+  deadlineMs: number,
+) =>
+  Effect.gen(function* () {
+    yield* spaceVisibility(task, root, deadlineMs, false);
+    const ledger = yield* Ledger;
+    const result = yield* Effect.result(
+      Friends.resumeSpaceTurn(
+        {
+          taskId: task.id,
+          wait,
+          timeoutMs,
+          deadlineMs,
+          requireSameCwd: true,
+        },
+        { scope: root.requestScope, rootTaskId: root.id, host: root.host },
+      ),
+    );
+    if (result._tag === "Failure") {
+      if (result.failure.code !== "uncertain") return yield* Effect.fail(result.failure);
+      return redactSpaceTurnReport({
+        task: yield* ledger.getTask(task.id),
+        delivery: "uncertain",
+        error: result.failure,
+        assignments: [],
+        assignmentProblem: null,
+      });
+    }
+    if (task.status === status.dispatching || task.status === status.uncertain)
+      yield* spaceVisibility(result.success.task, root, deadlineMs, false);
+    const receipt = yield* ledger.receipt(task.requestScope, task.requestId);
+    if (receipt?.taskId !== task.id || receipt.agentId !== result.success.task.agentId)
+      return yield* failWith("blocked", "Space operation has no verified receipt.");
+    return redactSpaceTurnReport(
+      receipt.status === "failed" ? { ...result.success, delivery: "failed" } : result.success,
+    );
+  });
+
+const readSpaceTask = (taskId: number) =>
+  Effect.gen(function* () {
+    const ledger = yield* Ledger;
+    const conversation = yield* ledger.conversation(taskId);
+    const task = conversation.tasks.find(({ id }) => id === taskId);
+    if (!task) return yield* failWith("blocked", "Space operation has no conversation.");
+    return { conversation, task };
+  });
+
+const appendSpace = (
+  input: {
+    threadId: string;
+    groupId: string | undefined;
+    target: string;
+    requestId: string;
+    prompt: string;
+    wait: boolean;
+    timeoutMs: number;
+  },
+  hostPin: { current: string | undefined },
+) =>
+  Effect.gen(function* () {
+    const { target, prompt, wait, timeoutMs } = input;
+    const deadlineMs = Date.now() + timeoutMs;
+    const space = yield* pinSpace(hostPin, deadlineMs);
+    const scope = space.prefix + spaceHash([input.groupId ?? null, input.threadId]);
+    const requestId = `${scope}:${spaceHash(input.requestId)}`;
+    const ledger = yield* Ledger;
+    const replay = (taskId: number) =>
+      Effect.gen(function* () {
+        const { task, conversation } = yield* readSpaceTask(taskId);
+        yield* checkSpaceConversation(conversation, space);
+        if (task.requestScope !== scope || task.requestId !== requestId)
+          return yield* failWith("blocked", "Space operation receipt is inconsistent.");
+        if (task.target !== target || task.prompt !== prompt)
+          return yield* failWith(
+            "conflict",
+            "Request ID already belongs to different work.",
+            "request_mismatch",
+          );
+        return yield* collectSpace(task, conversation.root, wait, timeoutMs, deadlineMs);
+      });
+    const prior = yield* ledger.receipt(scope, requestId);
+    if (prior !== null) return yield* replay(prior.taskId);
+
+    const rows = yield* ledger.listTasks(scope);
+    if (rows.some((entry) => entry._tag === "UnreadableTask"))
+      return yield* failWith("blocked", "Space thread is unreadable.");
+    const recorded = rows.find(
+      (entry) => entry._tag === "Task" && entry.task.requestId === requestId,
+    );
+    if (recorded?._tag === "Task") return yield* replay(recorded.task.id);
+    const head = rows.at(-1);
+    let parentId: number | null = null;
+    if (head?._tag === "Task") {
+      const { task, conversation } = yield* readSpaceTask(head.task.id);
+      yield* checkSpaceConversation(conversation, space);
+      if (task.target !== target)
+        return yield* failWith("conflict", "Thread is already bound to another Bot.");
+      const receipt = yield* ledger.receipt(scope, task.requestId);
+      if (receipt?.taskId !== task.id || receipt.agentId !== task.agentId)
+        return yield* failWith("blocked", "Space operation has no verified receipt.");
+      // A definitively failed start has no session to continue. Keep the Bot
+      // binding, and let a new request claim a replacement session atomically.
+      const failedStart =
+        task.sessionMode === "new" &&
+        task.status === status.failed &&
+        receipt.status === "failed" &&
+        (yield* ledger.session(task.agentId)) === null;
+      if (!failedStart) {
+        if (task.status !== status.completed && task.status !== status.failed)
+          return yield* failWith("conflict", "Thread has an unsettled turn.");
+        yield* spaceVisibility(task, conversation.root, deadlineMs, true);
+        parentId = task.id;
+      }
+    }
+
+    const options = {
+      prompt,
+      requestId,
+      wait,
+      timeoutMs,
+      ...(wait ? { deadlineMs } : {}),
+      requireSameCwd: true,
+      threadAppend: { scope, host: space.host, head: head?._tag === "Task" ? head.task.id : null },
+    };
+    const outcome = yield* Effect.result(
+      parentId === null
+        ? Friends.ask({ ...options, target })
+        : Friends.resume({ ...options, taskId: parentId }),
+    );
+    if (outcome._tag === "Failure") {
+      const claimed = yield* ledger.receipt(scope, requestId);
+      if (
+        claimed !== null &&
+        (outcome.failure.code === "conflict" || outcome.failure.code === "uncertain")
+      )
+        return yield* replay(claimed.taskId);
+      return yield* Effect.fail(outcome.failure);
+    }
+    const report = outcome.success;
+    if (report.delivery !== "sent" && report.delivery !== "failed") {
+      const { task, conversation } = yield* readSpaceTask(report.task.id);
+      yield* checkSpaceConversation(conversation, space);
+      yield* spaceVisibility(task, conversation.root, deadlineMs, false);
+    }
+    return redactSpaceTurnReport(report);
+  });
 
 export const dispatchRpcMethod = (
   method: string,
@@ -571,12 +854,112 @@ export const dispatchRpcMethod = (
     turn: redactTurnReport,
   },
 ): Effect.Effect<unknown, FriendsError, Services> => {
+  if (adapter.source !== "sdk" && SPACE_METHODS.has(method))
+    return failWith("usage", "Unknown RPC method.");
   if (rawParams !== undefined && !isPlainObject(rawParams)) {
     throw new RpcParamError("usage", "RPC params must be an object.");
   }
   const params = rawParams ?? {};
 
   switch (method) {
+    case SPACE_RPC.ensureBot: {
+      assertAllowedKeys(params, ENSURE_BOT_KEYS);
+      const name = parseBotName(params["name"]);
+      const model = parseSpaceId(params["model"], "model");
+      const preset = params["preset"];
+      const role = params["role"];
+      const description = params["description"];
+      if ((preset === undefined) === (role === undefined))
+        throw new RpcParamError("usage", "Provide exactly one of preset or role.");
+      if (preset !== undefined && (typeof preset !== "string" || !isPresetId(preset)))
+        throw new RpcParamError("invalid", "Unknown preset.");
+      if (
+        role !== undefined &&
+        (typeof role !== "string" || role.trim() === "" || role.includes("\0"))
+      )
+        throw new RpcParamError("invalid", "Role must be a non-empty string.");
+      if (
+        description !== undefined &&
+        (typeof description !== "string" || description.includes("\0"))
+      )
+        throw new RpcParamError("invalid", "Description must be a string.");
+      return Effect.gen(function* () {
+        yield* pinSpace(hostPin, Date.now() + DEFAULT_TIMEOUT_MS);
+        yield* Friends.createFriend({ name, model, preset, role, description }, { ensure: true });
+        return { name };
+      });
+    }
+    case SPACE_RPC.ask: {
+      assertAllowedKeys(params, SPACE_ASK_KEYS);
+      return appendSpace(
+        {
+          threadId: parseSpaceId(params["threadId"], "threadId"),
+          groupId:
+            params["groupId"] === undefined
+              ? undefined
+              : parseSpaceId(params["groupId"], "groupId"),
+          target: parseBotName(params["target"]),
+          requestId: parseSpaceId(params["requestId"], "requestId"),
+          prompt: parsePrompt(params["prompt"]),
+          wait: parseWait(params["wait"]),
+          timeoutMs: parseTimeoutMs(params["timeoutMs"]),
+        },
+        hostPin,
+      );
+    }
+    case SPACE_RPC.resume: {
+      assertAllowedKeys(params, SPACE_RESUME_KEYS);
+      const taskId = parseTaskId(params["taskId"]);
+      const wait = parseWait(params["wait"]);
+      const timeoutMs = parseTimeoutMs(params["timeoutMs"]);
+      return Effect.gen(function* () {
+        const deadlineMs = Date.now() + timeoutMs;
+        const { task, conversation } = yield* readSpaceTask(taskId);
+        const space = yield* pinSpace(hostPin, deadlineMs);
+        yield* checkSpaceConversation(conversation, space);
+        return yield* collectSpace(task, conversation.root, wait, timeoutMs, deadlineMs);
+      });
+    }
+    case SPACE_RPC.thread: {
+      assertAllowedKeys(params, TASK_ONLY_KEYS);
+      const taskId = parseTaskId(params["taskId"]);
+      return Effect.gen(function* () {
+        const deadlineMs = Date.now() + DEFAULT_TIMEOUT_MS;
+        const { task, conversation } = yield* readSpaceTask(taskId);
+        const space = yield* pinSpace(hostPin, deadlineMs);
+        yield* checkSpaceConversation(conversation, space);
+        const ledger = yield* Ledger;
+        const rows = yield* ledger.listTasks(task.requestScope);
+        const turns: ThreadTurn[] = [];
+        let rootId = conversation.root.id;
+        for (const row of rows) {
+          if (row._tag === "UnreadableTask")
+            return yield* failWith("blocked", "Space thread is unreadable.");
+          if (row.task.parentId !== null) continue;
+          const root = row.task;
+          yield* checkSpaceConversation(yield* ledger.conversation(root.id), space);
+          if (root.target !== task.target)
+            return yield* failWith("blocked", "Space thread binding is inconsistent.");
+          yield* spaceVisibility(root, root, deadlineMs, false);
+          const view = yield* Friends.readThread(root.id);
+          rootId = Math.min(rootId, view.rootId);
+          turns.push(...view.turns);
+        }
+        return {
+          rootId,
+          target: task.target,
+          host: space.host,
+          turns: turns.map(redactThreadTurn),
+        };
+      });
+    }
+    case SPACE_RPC.briefing: {
+      assertAllowedKeys(params, EMPTY_KEYS);
+      return Effect.gen(function* () {
+        const { prefix, host } = yield* pinSpace(hostPin, Date.now() + DEFAULT_TIMEOUT_MS);
+        return yield* spaceBriefing(prefix, host);
+      });
+    }
     case "catalog": {
       assertAllowedKeys(params, EMPTY_KEYS);
       return Effect.gen(function* () {
@@ -922,7 +1305,10 @@ export async function handleRpcLine(line: string, options: RpcContext): Promise<
     const safe = sanitizePanelError(options.startupError, "rpc");
     return errorResponse(rawId, rpcCodeFor(safe.code), safe.message, safe.code);
   }
-  if (!["catalog", "ask", "resume", "thread", "stop"].includes(method)) {
+  if (
+    !SPACE_METHODS.has(method) &&
+    !["catalog", "ask", "resume", "thread", "stop"].includes(method)
+  ) {
     return errorResponse(rawId, -32601, "Unknown RPC method.", "usage");
   }
 

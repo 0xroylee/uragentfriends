@@ -111,6 +111,7 @@ test.each([
     ["bind", "-222", "max"],
     ["unbind", "-222"],
     ["suggestions", "off"],
+    ["briefing", "00:00", "--space"],
     ["briefing", "off"],
   ])
     coverage.command(["telegram", ...args]);

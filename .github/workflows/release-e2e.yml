@@ -30,6 +30,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+          package-manager-cache: false
       - name: Install with the frozen lockfile
         run: bun install --frozen-lockfile
       - name: Validate release version and changelog
@@ -47,11 +51,17 @@ jobs:
           printf 'version=%s\nprerelease=%s\n' "$version" "$prerelease" >> "$GITHUB_OUTPUT"
       - name: Run static, unit, architecture, smoke, and isolation checks
         run: bun run check
-      - name: Package CLI release archive
-        run: bun run package:cli
-      - name: Verify CLI release archive and render notes
+      - name: Package CLI and SDK release archives
+        id: archives
+        run: |
+          bun run package:cli
+          bun run package:sdk
+          sdk_version=$(bun -e 'import sdk from "./packages/sdk/package.json"; console.log(sdk.version)')
+          printf 'sdk_stem=dist/release/gettomo-sdk-%s\n' "$sdk_version" >> "$GITHUB_OUTPUT"
+      - name: Verify CLI and SDK release archives and render notes
         env:
           VERSION: ${{ steps.release.outputs.version }}
+          SDK_STEM: ${{ steps.archives.outputs.sdk_stem }}
           TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: |
           stem="dist/release/gettomo-${VERSION}"
@@ -59,7 +69,7 @@ jobs:
           if [[ -n "$TAG" ]]; then
             tag_args=(--tag "$TAG")
           fi
-          bun scripts/verify-release.ts "$stem.tgz"
+          bun scripts/verify-release.ts "$stem.tgz" --sdk "$SDK_STEM.tgz"
           bun scripts/release-notes.ts render --version "$VERSION" "${tag_args[@]}" \
             --meta "$stem.json" --tarball "$stem.tgz" --output dist/release/release-notes.md
       - name: Write and verify release checksums
@@ -81,6 +91,14 @@ jobs:
             dist/release/gettomo-${{ steps.release.outputs.version }}.json
             dist/release/SHA256SUMS.txt
             dist/release/release-notes.md
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-sdk
+          path: |
+            ${{ steps.archives.outputs.sdk_stem }}.tgz
+            ${{ steps.archives.outputs.sdk_stem }}.json
           if-no-files-found: error
           retention-days: 30
 

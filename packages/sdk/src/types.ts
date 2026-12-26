@@ -1,11 +1,12 @@
+import type { preset, runtime, status } from "./choices.js";
 import type { TomoErrorCode } from "./errors.js";
 
-export type TomoRuntimeName = "paseo" | "orca" | "herdr" | "rex" | "scripted";
+export type TomoRuntimeName = (typeof runtime)[keyof typeof runtime];
+export type TomoPreset = (typeof preset)[keyof typeof preset];
 
 export type TomoTaskKind = "direct" | "group" | "delegated" | "synthesis" | "followup" | "attached";
 
-export type TomoTaskStatus =
-  "dispatching" | "running" | "completed" | "failed" | "uncertain" | "needs-attention";
+export type TomoTaskStatus = (typeof status)[keyof typeof status];
 
 export type TomoDelivery = "sent" | "already-sent" | "failed" | "uncertain" | "in-progress";
 
@@ -34,7 +35,7 @@ export interface CatalogModel {
 
 export interface CatalogFriend {
   readonly name: string;
-  readonly preset: "manager" | "engineer" | "custom";
+  readonly preset: TomoPreset;
   readonly model: string;
   readonly description: string;
   readonly avatar?: string | undefined;
@@ -80,6 +81,23 @@ export interface ResumeParams {
   readonly limit?: number | undefined;
 }
 
+export type EnsureBotParams = {
+  readonly name: string;
+  readonly model: string;
+  readonly description?: string | undefined;
+} & (
+  | { readonly preset: Exclude<TomoPreset, typeof preset.custom>; readonly role?: never }
+  | { readonly role: string; readonly preset?: never }
+);
+
+export interface SpaceAskParams
+  extends Pick<AskParams, "target" | "prompt" | "requestId" | "wait" | "timeoutMs"> {
+  readonly threadId: string;
+  readonly groupId?: string | undefined;
+}
+
+export type SpaceResumeParams = Pick<ResumeParams, "taskId" | "wait" | "timeoutMs">;
+
 export interface TomoTask {
   readonly id: number;
   readonly kind: TomoTaskKind;
@@ -97,6 +115,16 @@ export interface TomoTask {
   readonly error: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+type BriefingEntry = Pick<TomoTask, "id" | "friend" | "status" | "parentId">;
+
+export interface TomoBriefing {
+  readonly asOf: string;
+  readonly completed: ReadonlyArray<BriefingEntry>;
+  readonly failed: ReadonlyArray<BriefingEntry>;
+  readonly open: ReadonlyArray<BriefingEntry>;
+  readonly unreadable: ReadonlyArray<number>;
 }
 
 export interface TomoWireError {

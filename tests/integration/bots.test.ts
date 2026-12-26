@@ -794,10 +794,10 @@ for (const network of ["telegram", "discord"] as const) {
           const answer = await clickActivity(reopened, unfollow, 777, true);
           expect(answer?.["text"]).toBeUndefined();
           expect(edits).toHaveLength(beforeEdits);
-          expect(posts.slice(beforePosts)).toMatchObject([
-            { channel: "777", text: expect.stringContaining("Watchlist (0)") },
-          ]);
+          expect(posts).toHaveLength(beforePosts + 1);
           const fresh = posts.at(-1)!;
+          expect(fresh["channel"]).toBe("777");
+          expect(fresh["text"]).toContain("Watchlist (0)");
           expect(token(fresh, "Refresh")).not.toBe(token(reopened, "Refresh"));
           for (const staleToken of [unfollow, "fa:" + "0".repeat(24)]) {
             const staleAnswer = await clickActivity(reopened, staleToken, 777, true);
@@ -993,11 +993,37 @@ for (const network of ["telegram", "discord"] as const) {
       await run(network, "briefing", "00:00");
       await until(() => briefings().length === 2);
       expect(briefings()[1]?.["channel"]).toBe("777");
+      const legacyBriefing = () => {
+        using db = new Database(join(env.GETTOMO_HOME, network + ".db"), { readonly: true });
+        db.exec("PRAGMA busy_timeout=3000");
+        return db
+          .query<{ briefing: string | null; lastBriefing: string | null }, []>(
+            "SELECT briefing,lastBriefing FROM pairing",
+          )
+          .get();
+      };
+      const home = legacyBriefing()!;
+      expect(home.briefing).toBe("00:00");
+      expect(home.lastBriefing).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(await run(network, "briefing", "00:00", "--space")).toMatchObject({
+        briefing: "00:00",
+        briefingScope: "space",
+      });
+      await until(() => briefings().length === 3);
+      const spaceBriefing = briefings()[2];
+      expect(spaceBriefing?.["channel"]).toBe("777");
+      expect(spaceBriefing?.["text"]).toContain("Completed (0)");
+      expect(legacyBriefing()).toEqual({ ...home, briefing: null });
+      await run(network, "briefing", "off");
+      expect(legacyBriefing()).toEqual({ ...home, briefing: null });
+      await run(network, "briefing", "00:00");
       // Group run controls are Slack-only: here "runs" is an ordinary prompt for the DM Friend.
       emit(18, "runs");
       await until(() => posts.some((p) => completeDM(p, 4 + replayed)));
       expect(posts.some((p) => p["text"].startsWith("Runs ("))).toBe(false);
       expect((await run("task", String(4 + replayed))).task.prompt).toBe("runs");
+      expect(briefings()).toHaveLength(3);
+      await run(network, "briefing", "off");
       if (tg) {
         await refuse(telegramShareRefusal);
         expect((await run(network, "status")).bindings[0].share).toBe(0);

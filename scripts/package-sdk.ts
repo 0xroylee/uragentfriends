@@ -14,21 +14,16 @@ import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import sdkManifest from "../packages/sdk/package.json" with { type: "json" };
 import { scanModule } from "./architecture.ts";
+import { auditSdk } from "./verify-release.ts";
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
-const NODE20_SAFE_BUILTINS = new Set(["node:child_process", "node:path", "node:string_decoder"]);
+const NODE20_SAFE_BUILTINS = new Set([
+  "node:child_process",
+  "node:fs/promises",
+  "node:path",
+  "node:string_decoder",
+]);
 const TS_EXTENSION = /\.[cm]?tsx?$/u;
-
-const secrets: ReadonlyArray<[string, RegExp]> = [
-  ["a Slack token", /\bxox[abposr]-\d+-[A-Za-z0-9-]{8,}/u],
-  ["a Slack app token", /\bxapp-\d+-[A-Z0-9]+-\d+-[a-f0-9]{16,}/u],
-  ["a GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,})/u],
-  ["an npm token", /\bnpm_[A-Za-z0-9]{36}\b/u],
-  ["a private key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/u],
-  ["a home directory path", /\/(?:Users|home)\/[A-Za-z0-9._-]+\/(?!\.\.\.)/u],
-];
-const absoluteFriendPath =
-  /(?:^|[\s"'`=(:])\/(?:[^\s"'`/]+\/)*\.(?:agent-friends|gettomo)\/friends\//u;
 
 const { values } = parseArgs({ options: { version: { type: "string" } } });
 const version = values.version ?? sdkManifest.version;
@@ -170,16 +165,10 @@ try {
   if (!archive) throw new Error("Packing @gettomo/sdk did not produce a tarball");
   const packedTarball = join(packed, archive);
 
-  const tarEntries = execFileSync("tar", ["-tzf", packedTarball], { encoding: "utf8" })
-    .trimEnd()
-    .split("\n")
-    .toSorted();
-  const tarTypes = execFileSync("tar", ["-tvzf", packedTarball], { encoding: "utf8" })
-    .trimEnd()
-    .split("\n");
-  if (tarTypes.length !== tarEntries.length || tarTypes.some((line) => !line.startsWith("-"))) {
-    throw new Error("SDK tarball must contain only regular files");
-  }
+  const { entries: tarEntries } = auditSdk(
+    (command, args) => execFileSync(command, args, options),
+    packedTarball,
+  );
   const expectedEntries = [
     "package/README.md",
     ...distFiles.map((f) => `package/dist/${f}`),
@@ -189,40 +178,6 @@ try {
     throw new Error(
       `SDK tarball files mismatch: expected ${expectedEntries.join(", ")}, found ${tarEntries.join(", ")}`,
     );
-  }
-
-  const forbiddenFields = [
-    "dependencies",
-    "devDependencies",
-    "optionalDependencies",
-    "peerDependencies",
-    "bundleDependencies",
-    "bundledDependencies",
-    "workspaces",
-  ];
-  const packedPkg = JSON.parse(
-    execFileSync("tar", ["-xOzf", packedTarball, "package/package.json"], { encoding: "utf8" }),
-  ) as Record<string, unknown>;
-  for (const key of forbiddenFields) {
-    if (key in packedPkg) {
-      throw new Error(`SDK tarball has forbidden manifest field ${key}`);
-    }
-  }
-  if (/(workspace|file|link):/u.test(JSON.stringify(packedPkg))) {
-    throw new Error("SDK tarball package.json has a workspace:, file:, or link: reference");
-  }
-
-  for (const entry of tarEntries) {
-    const text = execFileSync("tar", ["-xOzf", packedTarball, entry], { encoding: "utf8" });
-    if (/(?:workspace|link):/u.test(text)) {
-      throw new Error(`SDK tarball entry ${entry} embeds a workspace: or link: reference`);
-    }
-    const leaked = secrets.find(([, pattern]) => pattern.test(text));
-    if (leaked || absoluteFriendPath.test(text)) {
-      throw new Error(
-        `SDK tarball entry ${entry} contains ${leaked ? leaked[0] : "an absolute Friends path"}`,
-      );
-    }
   }
 
   mkdirSync(releaseDir, { recursive: true });

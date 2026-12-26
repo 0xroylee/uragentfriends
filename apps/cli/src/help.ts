@@ -291,7 +291,7 @@ const commandHelp: Record<string, ReadonlyArray<string>> = {
     channelSetupUsage("slack"),
     "       gettomo slack connect --owner U... [--dm <friend|@group>]",
     "       gettomo slack status | disconnect | approvals on|off",
-    "       gettomo slack suggestions on|off | briefing HH:MM|off",
+    "       gettomo slack suggestions on|off | briefing HH:MM [--space] | briefing off",
     "       gettomo slack bind '#channel' <friend|@group> [--share-results]",
     "       gettomo slack unbind '#channel'",
     "",
@@ -299,6 +299,7 @@ const commandHelp: Record<string, ReadonlyArray<string>> = {
     "DM 'max: prompt' or mention the app in a bound channel. Reply in the thread to continue.",
     "DM suggest [@group] <prompt> or briefing for a read-only preview. Suggestions mode",
     "previews plain DMs. Address a Friend to send. Daily briefings use the host clock.",
+    "Use --space to schedule a briefing for the current checkout and runtime host.",
     "Top-level owner DMs: tasks, sessions, status #12, link #12 or resume #12 <prompt>.",
     "Link starts a thread without sending a prompt. Resume sends a follow-up immediately.",
     "Use --share-results only in trusted channels. It publishes agent replies to all members.",
@@ -373,7 +374,8 @@ for (const network of ["telegram", "discord"])
   commandHelp[network] = [
     channelSetupUsage(network),
     "       gettomo " + network + " connect --owner <user-id> [--dm <friend|@group>]",
-    "       gettomo " + network + " status | disconnect | suggestions on|off | briefing HH:MM|off",
+    "       gettomo " + network + " status | disconnect | suggestions on|off",
+    "       gettomo " + network + " briefing HH:MM [--space] | briefing off",
     "       gettomo " +
       network +
       " bind <channel-id> <friend|@group>" +
@@ -381,6 +383,7 @@ for (const network of ["telegram", "discord"])
     "       gettomo " + network + " unbind <channel-id>",
     "Set " + network.toUpperCase() + "_BOT_TOKEN and use numeric IDs. Run gettomo bridge start.",
     "Only the owner can send work. DM max: <prompt>, tasks, sessions, briefing, link #12 or resume #12 <prompt>.",
+    "Use --space to schedule a briefing for the current checkout and runtime host.",
     "Reply to a bot message to continue. Mention the bot to start work in a bound channel.",
     ...(network === "discord"
       ? [

@@ -6,6 +6,7 @@ import {
   type FriendConfig,
   type FriendPaths,
   isGroupTarget,
+  isSdkSpaceScope,
   type SessionLink,
   type Task,
 } from "./model.ts";
@@ -28,6 +29,7 @@ import {
   reconcile,
   requireHost,
   sameAccess,
+  type SpaceCollect,
   unsettledMessage,
   type WaitOptions,
   withWorkspace,
@@ -95,7 +97,15 @@ export {
 } from "./threads.ts";
 export type { FriendPaths };
 
+/** Pins a direct thread append to a host and to the head observed before dispatch. */
+interface ThreadAppend {
+  readonly scope: string;
+  readonly host: string;
+  readonly head: number | null;
+}
+
 export interface AskInput extends WaitOptions {
+  readonly threadAppend?: ThreadAppend;
   readonly reuse?: boolean;
   /** Start a session that may edit files in its own Git worktree. Only the local CLI sets it. */
   readonly edit?: boolean;
@@ -189,6 +199,8 @@ export const ask = (input: AskInput) =>
     const notes = yield* notesForWork;
     const target = yield* readTarget(input.target);
     if (target.kind === "group") {
+      if (input.threadAppend !== undefined)
+        return yield* failWith("invalid", "A thread append requires an individual Friend.");
       const group = target.group;
       const name = group.name;
       const lead = yield* registry.readFriend(group.lead);
@@ -231,7 +243,7 @@ export const ask = (input: AskInput) =>
     const binding = yield* askBinding(input, friend, requestId);
     if ("existing" in binding) return yield* finishTurn(binding.existing, timed);
     const dispatched = yield* dispatch({
-      scope: `ask:${friend.name}`,
+      scope: input.threadAppend?.scope ?? `ask:${friend.name}`,
       requestId,
       kind: binding.parentId === null ? "direct" : "followup",
       target: friend.name,
@@ -242,6 +254,8 @@ export const ask = (input: AskInput) =>
           ? directPrompt(friend, input.prompt, notes, input.threadContext)
           : input.prompt,
       access: input.edit ? "edit" : "read-only",
+      expectedHost: input.threadAppend?.host,
+      expectedScopeHead: input.threadAppend?.head,
       ...binding,
     });
     return yield* withWorkspace(yield* finishTurn(dispatched, timed));
@@ -252,6 +266,7 @@ export const ask = (input: AskInput) =>
 export const resumeScope = (taskId: number) => `resume:${taskId}`;
 
 export interface ResumeInput extends WaitOptions {
+  readonly threadAppend?: ThreadAppend;
   readonly taskId: number;
   readonly prompt?: string | undefined;
   /** Required to continue an editable session, refused for a read-only one. */
@@ -263,7 +278,7 @@ export interface ResumeInput extends WaitOptions {
  * Without a prompt: confirm delivery, wait for the reply and settle assignments.
  * With a prompt: continue the task's linked session with a follow-up task.
  */
-export const resume = (input: ResumeInput) =>
+const resumeTurn = (input: ResumeInput, spaceCollect?: SpaceCollect) =>
   Effect.gen(function* () {
     const timed = input;
     const ledger = yield* Ledger;
@@ -277,7 +292,7 @@ export const resume = (input: ResumeInput) =>
       if (input.edit) return yield* failWith("usage", "--edit needs a follow-up prompt");
       let task = base;
       if (task.status === "dispatching" || task.status === "uncertain")
-        task = yield* reconcile(task, { requireSameCwd: input.requireSameCwd });
+        task = yield* reconcile(task, { requireSameCwd: input.requireSameCwd, spaceCollect });
       return yield* withWorkspace(
         yield* finishTurn({ task, delivery: "already-sent", error: null }, timed),
       );
@@ -298,7 +313,7 @@ export const resume = (input: ResumeInput) =>
     }
     const friend = yield* registry.readFriend(base.friend);
     const dispatched = yield* dispatch({
-      scope: resumeScope(base.id),
+      scope: input.threadAppend?.scope ?? resumeScope(base.id),
       requestId: input.requestId ?? host.newId(),
       kind: "followup",
       target: base.target,
@@ -308,10 +323,20 @@ export const resume = (input: ResumeInput) =>
       wire: input.prompt,
       access: input.edit ? "edit" : "read-only",
       requireSameCwd: input.requireSameCwd,
+      expectedHost: input.threadAppend?.host,
+      expectedScopeHead: input.threadAppend?.head,
       session: { mode: "existing", agentId: base.agentId, host: session.host },
     });
     return yield* withWorkspace(yield* finishTurn(dispatched, timed));
   });
+
+export const resume = (input: ResumeInput) => resumeTurn(input);
+
+/** The Space adapter verifies visibility and ownership before granting recovery. */
+export const resumeSpaceTurn = (
+  input: WaitOptions & { taskId: number; deadlineMs: number },
+  binding: Omit<SpaceCollect, "wait" | "deadlineMs">,
+) => resumeTurn(input, { ...binding, wait: input.wait, deadlineMs: input.deadlineMs });
 
 /** Pin retries to their original task, even if newer sessions now rank higher. */
 export const route = (input: AskInput) =>
@@ -397,6 +422,18 @@ export const route = (input: AskInput) =>
     return yield* finishTurn(result, input);
   });
 
+const manualLinkTarget = (agentId: string) =>
+  Effect.gen(function* () {
+    const ledger = yield* Ledger;
+    const existing = yield* ledger.session(agentId);
+    if (existing?.taskId != null) {
+      const { root } = yield* ledger.conversation(existing.taskId);
+      if (isSdkSpaceScope(root.requestScope))
+        return yield* failWith("conflict", "Continue this thread through its owning Space.");
+    }
+    return existing;
+  });
+
 /** Attaches an existing runtime session to a task so later follow-ups continue there. */
 export const link = (taskId: number, agentId: string) =>
   Effect.gen(function* () {
@@ -406,7 +443,9 @@ export const link = (taskId: number, agentId: string) =>
     const host = yield* HostEnv;
     if (!AGENT_ID.test(agentId)) return yield* failWith("invalid", `invalid agent ID "${agentId}"`);
     // Integrity guard: the whole conversation must be readable before any runtime call.
-    yield* ledger.conversation(taskId);
+    const { root } = yield* ledger.conversation(taskId);
+    if (isSdkSpaceScope(root.requestScope))
+      return yield* failWith("conflict", "Continue this thread through its owning Space.");
     const task = yield* ledger.getTask(taskId);
     const receipt = yield* ledger.receipt(task.requestScope, task.requestId);
     const unsettled =
@@ -417,8 +456,7 @@ export const link = (taskId: number, agentId: string) =>
         `task #${task.id} is already linked to session ${task.agentId}; follow up there with 'gettomo resume ${task.id} <prompt>'`,
       );
     }
-    const existing = yield* ledger.session(agentId);
-    if (existing !== null && existing.taskId !== null) yield* ledger.conversation(existing.taskId);
+    const existing = yield* manualLinkTarget(agentId);
     if (task.agentId !== agentId && (isGroupTarget(task.target) || existing !== null))
       return yield* failWith(
         "conflict",
@@ -495,8 +533,7 @@ export const attach = (friendName: string, agentId: string) =>
     yield* checkName("friend", friendName);
     if (!AGENT_ID.test(agentId)) return yield* failWith("invalid", `invalid agent ID "${agentId}"`);
     const friend = yield* registry.readFriend(friendName);
-    const existing = yield* ledger.session(agentId);
-    if (existing !== null && existing.taskId !== null) yield* ledger.conversation(existing.taskId);
+    const existing = yield* manualLinkTarget(agentId);
     if (existing !== null && existing.friend !== friend.name) {
       return yield* failWith(
         "conflict",

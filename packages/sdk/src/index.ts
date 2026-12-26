@@ -1,3 +1,4 @@
+export { preset, runtime, status } from "./choices.js";
 export { createTomoClient } from "./client.js";
 export {
   isTomoErrorCode,
@@ -23,10 +24,12 @@ export type {
   ResumeParams,
   ThreadContextEntry,
   TomoAssignmentReport,
+  TomoBriefing,
   TomoCatalog,
   TomoClient,
   TomoDelivery,
   TomoDispatchResult,
+  TomoPreset,
   TomoRuntimeName,
   TomoStoppedSlot,
   TomoStopResult,
@@ -40,3 +43,5 @@ export type {
   TomoTurnReport,
   TomoWireError,
 } from "./types.js";
+export * from "./space.js";
+export * from "./workflow.js";

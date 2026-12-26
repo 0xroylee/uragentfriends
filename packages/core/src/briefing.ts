@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { nameProblem, type Task } from "./model.ts";
+import { isSdkSpacePrefix, nameProblem, status, type Task } from "./model.ts";
 import { HostEnv, Ledger } from "./ports.ts";
 
 type Entry = Pick<Task, "id" | "friend" | "status" | "parentId">;
@@ -13,29 +13,52 @@ export interface Briefing {
 
 // Use recorded turn outcomes, even when Paseo is offline. A lead and its
 // workers are distinct turns. Completing a lead does not settle its workers.
-export const dailyBriefing = Effect.gen(function* () {
-  const asOf = (yield* HostEnv).now();
-  const now = Date.parse(asOf);
-  const result: Briefing = { asOf, completed: [], failed: [], open: [], unreadable: [] };
-  const entries = yield* (yield* Ledger).listTasks();
-  for (const row of entries.toReversed()) {
-    if (row._tag === "UnreadableTask") {
-      result.unreadable.push(row.id);
-      continue;
+const readBriefing = (scope?: { prefix: string; host: string }) =>
+  Effect.gen(function* () {
+    const asOf = (yield* HostEnv).now();
+    const now = Date.parse(asOf);
+    const result: Briefing = { asOf, completed: [], failed: [], open: [], unreadable: [] };
+    if (scope && (!isSdkSpacePrefix(scope.prefix) || !scope.host)) return result;
+    const all = yield* (yield* Ledger).listTasks();
+    const entries = scope
+      ? all.filter(
+          (row) =>
+            row._tag === "Task" &&
+            row.task.host === scope.host &&
+            row.task.requestScope.startsWith(scope.prefix) &&
+            row.task.requestId.startsWith(row.task.requestScope + ":"),
+        )
+      : all;
+    const ids = scope
+      ? new Set(entries.flatMap((row) => (row._tag === "Task" ? [row.task.id] : [])))
+      : undefined;
+    for (const row of entries.toReversed()) {
+      if (row._tag === "UnreadableTask") {
+        result.unreadable.push(row.id);
+        continue;
+      }
+      const { id, friend, status: taskStatus, parentId, updatedAt } = row.task;
+      const age = now - Date.parse(updatedAt);
+      if (nameProblem("friend", friend) || !Number.isFinite(age)) {
+        result.unreadable.push(id);
+        continue;
+      }
+      const entry = {
+        id,
+        friend,
+        status: taskStatus,
+        parentId: ids && parentId !== null && !ids.has(parentId) ? null : parentId,
+      };
+      if (taskStatus === status.completed || taskStatus === status.failed) {
+        if (age >= 0 && age < 86400000) result[taskStatus].push(entry);
+      } else result.open.push(entry);
     }
-    const { id, friend, status, parentId, updatedAt } = row.task;
-    const age = now - Date.parse(updatedAt);
-    if (nameProblem("friend", friend) || !Number.isFinite(age)) {
-      result.unreadable.push(id);
-      continue;
-    }
-    const entry = { id, friend, status, parentId };
-    if (status === "completed" || status === "failed") {
-      if (age >= 0 && age < 86400000) result[status].push(entry);
-    } else result.open.push(entry);
-  }
-  return result;
-});
+    return result;
+  });
+
+export const dailyBriefing = readBriefing();
+
+export const spaceBriefing = (prefix: string, host: string) => readBriefing({ prefix, host });
 
 const section = (title: string, entries: Entry[]) => {
   const rows = entries

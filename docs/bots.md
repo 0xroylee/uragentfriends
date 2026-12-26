@@ -133,6 +133,8 @@ Send `tasks`, `sessions`, `status #12`, `suggest login redirect`, or `briefing` 
 
 Both services support `suggestions on|off` and `briefing HH:MM|off` with the same [owner DM behavior](slack.md#suggestions-and-daily-briefings). Settings are independent. For example, `gettomo telegram briefing 09:00` enables the daily Telegram briefing in headquarters. The bot needs an existing private chat. No schedule is enabled automatically.
 
+Add `--space` to send a daily briefing for SDK work in the checkout and runtime host selected when you set the schedule. The bridge sends it while running for that Space.
+
 Use `gettomo discord unbind 234567890123456789` or `gettomo telegram unbind -1001234567890` to retire a binding. Use `gettomo discord disconnect --friend max` to remove a teammate Discord pairing. `gettomo discord disconnect` removes the primary pairing and its readable teammate pairings and queued work. Use `gettomo telegram disconnect` to remove its bot pairing and queue. Revoke compromised tokens at the provider. Existing tasks and sessions remain available.
 
 ## Delivery and recovery
