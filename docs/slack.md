@@ -81,6 +81,12 @@ Suggestions mode previews unaddressed top-level DMs instead of sending them to t
 
 The daily DM goes only to the paired owner in headquarters. It uses 24-hour time on the daemon host. The first check at or after the selected time sends today's briefing, even if you enable it late. The daemon skips missed days and records an attempt before sending, so a connection failure can lose a briefing. Restarting or changing the time does not repeat today's attempt. Run `gettomo slack briefing off` to disable it.
 
+From the checkout you want to follow, use `--space` to schedule a briefing scoped to that Space.
+
+```sh
+gettomo slack briefing 09:00 --space
+```
+
 ## Continue existing work
 
 Send [`/tomo inbox`](sessions.md#what-needs-you) in a new owner DM to see blockers and replies to collect by project. **View details** shares request and reply excerpts with Slack. Use **Collect reply** to save a ready response or **Recent results** to review completed work.
@@ -162,3 +168,28 @@ In a trusted channel, send `@GetTomo bind` or `/tomo bind` to connect it to your
 Send `@GetTomo channels` in a channel or `channels` in your GetTomo DM to see available channels and bindings privately. Use `bind #engineering [target] [status|share]` or `unbind #engineering`. A channel mention or ID also works.
 
 Chat `bind` and `unbind` run once on receipt, so send the command again if the daemon stops before confirming.
+
+## Use GetTomo from an existing Slack app
+
+Use `gettomo slack setup`, `gettomo bridge start`, and `gettomo slack status` for the built-in bridge. To connect a Slack app you already operate to the SDK, call the [example handler](../examples/slack.ts) from that app's existing listener. Each Slack app keeps its own event consumer.
+
+```ts
+import { bot, preset, runtime, space } from "@gettomo/sdk";
+import { createSlackHandler } from "./slack.ts";
+
+const project = await space({ cwd: projectDir, runtime: runtime.paseo, hostId });
+const handleMessage = createSlackHandler(
+  verifiedOwnerDm,
+  project,
+  bot({ name: "alex", model: reviewModel, preset: preset.manager }),
+  postOnce,
+);
+// Pass each normalized, queued Slack message to handleMessage.
+// Call await project.close() when the app shuts down.
+```
+
+Have your listener verify Slack delivery using its existing Socket Mode connection or request signature checks. At startup, use the bot token's `auth.test` workspace and bot user IDs, the human owner's verified member ID, and the one-to-one DM channel returned by `conversations.open` for that owner. Supply these values as `verifiedOwnerDm`. When normalizing events, set `isPrivateDm` only for a private one-to-one DM and `isHumanMessage` only for an ordinary human message. Drop shared events, bot events, and message subtypes such as edits in your listener. The example checks the workspace, sender, and exact DM channel before sending a prompt. If you copy the example into an app, import its SDK symbols from `@gettomo/sdk`.
+
+Persist accepted messages in the listener's existing queue and process turns in order within a Slack thread. The example uses workspace, channel, and root timestamp as the Space thread ID, plus the message timestamp for a distinct request ID per turn. Retry the same message against the same checkout, host, and Bot after an interrupted SDK call. The request ID recovers the existing operation, and a follow-up uses the original root timestamp with a new message timestamp. If a turn is still running, retry that queued turn before dispatching the next message in the thread.
+
+Implement `postOnce(key, reply)` with your app's durable delivery records and `chat.postMessage`. Use the supplied delivery key to skip an already sent reply. Record an attempt before sending and reconcile uncertain sends before retrying so a crash after Slack receives a post does not duplicate it. The example shares a bounded plain-text result only in the verified owner DM. Keep the returned operation ID for local inspection, and resolve permission requests in the connected runtime.

@@ -25,6 +25,7 @@ export interface Pairing extends Tokens {
   suggestions: number;
   briefing: string | null;
   lastBriefing: string | null;
+  briefingSpace?: string;
   since: number;
   cursor: number;
   heartbeat: number;

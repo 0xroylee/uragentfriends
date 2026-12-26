@@ -22,7 +22,14 @@ import {
 } from "./activity-control.ts";
 import { record } from "./bot-api.ts";
 import { stampPattern } from "./bridge-ingress.ts";
-import { type Blocker, dailyBriefing, expandCommandPrompt, briefingText } from "@gettomo/core";
+import {
+  type Blocker,
+  dailyBriefing,
+  spaceBriefing,
+  expandCommandPrompt,
+  briefingText,
+} from "@gettomo/core";
+import { Effect } from "effect";
 import { acceptAction, approvalLoop } from "./approvals.ts";
 import { setTimeout as schedule, clearTimeout as cancel } from "node:timers";
 import { createHash } from "node:crypto";
@@ -36,7 +43,7 @@ import {
   nextChatMessage,
   type LiveStatuses,
 } from "./bridge.ts";
-import { type Execute, socket } from "./config.ts";
+import { currentBriefingSpace, type Execute, socket } from "./config.ts";
 import { chatInvocation, instantCommand, resolveCommand, argumentsRequired } from "./commands.ts";
 import { formatChat } from "./format.ts";
 import type { SlashAck, Transport } from "./socket.ts";
@@ -53,21 +60,52 @@ export async function sendBriefing(
   execute: Execute,
   stopped: () => boolean,
 ) {
-  if (!p.briefing) return;
+  const { briefing: time, briefingSpace: scope } = p;
+  if (!time) return;
   const now = new Date();
   const day = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join("-");
-  if (
-    (p.lastBriefing && p.lastBriefing >= day) ||
-    pad(now.getHours()) + ":" + pad(now.getMinutes()) < p.briefing
-  )
-    return;
-  const report = await execute(dailyBriefing).catch(() => null);
-  if (!report || stopped() || s.current()?.id !== p.id) return;
+  const due = (pairing: Pairing) => (pairing.lastBriefing ?? "") < day;
+  if (!due(p) || pad(now.getHours()) + ":" + pad(now.getMinutes()) < time) return;
+  const program =
+    scope === undefined
+      ? dailyBriefing
+      : currentBriefingSpace.pipe(
+          Effect.flatMap(({ prefix, host }) =>
+            prefix === scope ? spaceBriefing(prefix, host) : Effect.succeed(null),
+          ),
+        );
+  const report = await execute(program).catch(() => null);
+  if (!report) return;
+
+  const selected = () => {
+    if (stopped() || s.damagedPairing()) return null;
+    const current = s.paired(p);
+    return current?.briefing === time &&
+      current.briefingSpace === scope &&
+      current.owner === p.owner &&
+      current.team === p.team &&
+      current.bot === p.bot &&
+      current.botToken === p.botToken &&
+      current.appToken === p.appToken
+      ? current
+      : null;
+  };
   const claimed = s.db
-    .query(`UPDATE pairing SET lastBriefing=? WHERE id=? AND owner=? AND briefing=?
-    AND (lastBriefing IS NULL OR lastBriefing<?)`)
-    .run(day, p.id, p.owner, p.briefing, day);
-  if (claimed.changes) await client.direct(p.owner, briefingText(report));
+    .transaction(() => {
+      const current = selected();
+      if (!current || !due(current)) return false;
+      const claim =
+        scope === undefined
+          ? s.db.run("UPDATE pairing SET lastBriefing=? WHERE id=?", [day, p.id])
+          : s.db.run("UPDATE space_briefings SET lastBriefing=? WHERE pairing=? AND scope=?", [
+              day,
+              p.id,
+              scope,
+            ]);
+      return claim.changes === 1;
+    })
+    .immediate();
+  if (claimed) await client.direct(p.owner, briefingText(report), () => selected() !== null);
 }
 
 function formatSlackControl(p: Pairing, text: string) {

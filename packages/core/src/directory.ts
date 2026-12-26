@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { failWith, FriendsError } from "./errors.ts";
 import {
   isGroupTarget,
+  isSdkSpaceScope,
   runtimeLabel,
   type Blocker,
   type DeliveryReceipt,
@@ -83,6 +84,8 @@ const directory = (all: boolean, routing = false) =>
       if (!all && live.cwd !== cwd) continue;
       const link = owners.get(live.agentId);
       const { recent: history, verified, damage } = yield* resolveSession(live.agentId, host, link);
+      // A historical CLI attachment can be newer than the owning Space turn.
+      if (routing && history.some(({ task }) => isSdkSpaceScope(task.requestScope))) continue;
       const recent: typeof history = [];
       let sessionDamage: FriendsError | null = damage;
       const ambiguousRefusalIds = new Set<number>();
@@ -539,6 +542,7 @@ export const canContinue = (source: Task, allowLinkedReplacement = false) =>
     const origin = yield* sessionOrigin(source, session);
     if (
       !origin ||
+      isSdkSpaceScope(origin.requestScope) ||
       (!delivered(source, receipt) && !replacementDelivered(source, session, origin, receipt))
     )
       return false;

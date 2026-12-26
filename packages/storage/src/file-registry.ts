@@ -39,6 +39,7 @@ export { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE };
 type RegistryShape = (typeof FriendRegistry)["Service"];
 
 const CONFIG_HEADER = "# Friend settings. Edit freely; 'model' applies to new sessions only.\n";
+const MODEL_BINDING_COMMENT = "# gettomo model binding: ";
 const GROUP_HEADER = "# Group settings. The lead coordinates; members may receive assignments.\n";
 
 /** Marks a file the user must repair. Carried as an exception so read helpers stay simple. */
@@ -126,6 +127,24 @@ function parseCommands(source: string): CommandEntry[] {
   return [...commands.values()].map((command) => ({ _tag: "Command", command }));
 }
 
+// Keep the binding in the same atomic write as the model, using a YAML comment for older CLIs.
+const readRequestedModel = (text: string, model: string): string | undefined => {
+  const line = text.split(/\r?\n/, 2)[1];
+  if (!line?.startsWith(MODEL_BINDING_COMMENT)) return undefined;
+  try {
+    const binding: unknown = JSON.parse(line.slice(MODEL_BINDING_COMMENT.length));
+    if (!Array.isArray(binding) || binding.length !== 2 || binding[0] !== model) return undefined;
+    const selector: unknown = binding[1];
+    if (typeof selector !== "string" || selector === model) return undefined;
+    const requested = parseModelRef(selector);
+    return requested && requested.provider === parseModelRef(model)?.provider
+      ? selector
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 const parseFriendConfig = (text: string, name: string): FriendConfig => {
   const label = "friend.yaml";
   try {
@@ -156,10 +175,12 @@ const parseFriendConfig = (text: string, name: string): FriendConfig => {
   }
   const description = data["description"] ?? "";
   if (typeof description !== "string") throw new Damaged(`${label} description must be a string`);
+  const requestedModel = readRequestedModel(text, model);
   return {
     name,
     preset,
     model,
+    ...(requestedModel !== undefined ? { requestedModel } : {}),
     description,
     ...(avatar !== undefined ? { avatar } : {}),
     createdAt: field(data, "createdAt", label),
@@ -195,6 +216,9 @@ const privateFile = { flag: "wx", mode: PRIVATE_FILE_MODE } as const;
 
 const friendYaml = (config: FriendConfig): string =>
   CONFIG_HEADER +
+  (config.requestedModel === undefined
+    ? ""
+    : `${MODEL_BINDING_COMMENT}${JSON.stringify([config.model, config.requestedModel])}\n`) +
   Bun.YAML.stringify(
     {
       name: config.name,
@@ -357,7 +381,12 @@ export const makeFileRegistry = (home: string): RegistryShape => {
             try {
               const loaded = loadFriend(name);
               if (loaded !== "missing") {
-                const { role: _role, memory: _memory, ...friend } = loaded;
+                const {
+                  role: _role,
+                  memory: _memory,
+                  requestedModel: _requestedModel,
+                  ...friend
+                } = loaded;
                 result.push({ _tag: "Readable", friend });
               }
             } catch (error) {

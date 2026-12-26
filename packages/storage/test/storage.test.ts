@@ -828,6 +828,86 @@ const watchedFixture = async (path: string, first = claimInput("watched-migratio
   return { ledger, input };
 };
 
+const spaceScope = `space:${"a".repeat(32)}:${"b".repeat(32)}`;
+
+test("a Space claim reserves the agent across connections before the link is recorded", async () => {
+  const path = join(temp(), "friends.db");
+  const owner = makeSqliteLedger(path);
+  const peer = makeSqliteLedger(path);
+  const first = { ...claimInput("reserved"), scope: spaceScope };
+  const { agentId, host, friend } = first.task;
+  try {
+    await claimDelivered(peer, claimInput("legacy"));
+    expect(await run(peer.session(agentId))).toBeNull();
+    await run(owner.claim(first));
+    const manual = {
+      agentId,
+      host,
+      friend,
+      model: "model",
+      origin: "linked",
+      createdAt: first.now,
+    } as const;
+    expect(await code(peer.linkSession({ ...manual, taskId: 1 }))).toBe("conflict");
+    expect(await code(peer.linkSession({ ...manual, taskId: 2, agentId: "unowned" }))).toBe(
+      "conflict",
+    );
+    expect(
+      await code(
+        peer.claim({
+          ...claimInput("attachment"),
+          scope: "attach:max",
+          task: { ...first.task, kind: "attached", sessionMode: "existing" },
+        }),
+      ),
+    ).toBe("conflict");
+    expect(await run(peer.listSessions())).toEqual([]);
+    expect(await run(peer.listTasks())).toHaveLength(2);
+  } finally {
+    owner.close();
+    peer.close();
+  }
+});
+
+test("historical attachments cannot resume a Space or become the parent of a Space turn", async () => {
+  const path = join(temp(), "friends.db");
+  const first = claimInput("original");
+  const { ledger } = await watchedFixture(path, first);
+  try {
+    // Reproduce a pre-fix attachment beside a completed Space root.
+    await claimDelivered(ledger, {
+      ...claimInput(first.task.agentId),
+      scope: "attach:max",
+      messageId: "attach-" + first.task.agentId,
+      task: { ...first.task, kind: "attached", sessionMode: "existing" },
+    });
+    using db = new Database(path);
+    db.run("UPDATE tasks SET request_scope=? WHERE id=1", [spaceScope]);
+    db.run("UPDATE receipts SET request_scope=? WHERE task_id=1", [spaceScope]);
+    const next = {
+      ...claimInput("next"),
+      task: { ...first.task, kind: "followup", sessionMode: "existing", parentId: 2 },
+    } satisfies ClaimInput;
+    for (const scope of ["resume:2", "route:max", spaceScope]) {
+      expect(await code(ledger.claim({ ...next, scope }))).toBe("conflict");
+      expect(await run(ledger.receipt(scope, next.requestId))).toBeNull();
+    }
+    expect(
+      (
+        await run(
+          ledger.claim({
+            ...next,
+            scope: spaceScope,
+            task: { ...next.task, parentId: 1 },
+          }),
+        )
+      )._tag,
+    ).toBe("Claimed");
+  } finally {
+    ledger.close();
+  }
+});
+
 const restoreLegacyLayout = (raw: Database, version: number) => {
   raw.exec(
     "PRAGMA journal_mode=DELETE; DROP TABLE session_watches; ALTER TABLE sessions DROP COLUMN runtime;",

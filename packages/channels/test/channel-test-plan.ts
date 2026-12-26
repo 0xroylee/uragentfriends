@@ -49,6 +49,7 @@ const common = {
   unbind: runs,
   suggestions: runs,
   briefing: runs,
+  "briefing --space": runs,
   [liveChecks.rest]: runsCapability,
   [liveChecks.delivery]: runsCapability,
   [liveChecks.cleanup]: runsCapability,
@@ -107,6 +108,7 @@ const e2eCommands = [
   "unbind",
   "suggestions",
   "briefing",
+  "briefing --space",
 ];
 const liveSteps = [liveChecks.rest, liveChecks.delivery, liveChecks.cleanup, httpRefusal];
 

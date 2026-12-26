@@ -820,13 +820,17 @@ describe("gettomo e2e (scripted runtime)", () => {
     expect(s.json(["suggest", "search indexing"]).decision).toBe("none");
     s.setScenario({});
     const other = s.json(["ask", "alex", "different session"]);
+    const before = s.state().messages;
+    expect(before).toHaveLength(2);
+    expect(s.json(["suggest", "search indexing"]).taskId).toBe(task.id);
     const db = new Database(join(s.home, "friends.db"));
     db.run("UPDATE sessions SET task_id=? WHERE agent_id=?", [other.task.id, task.agentId]);
     db.close();
-    const mismatch = s.json(["suggest", "search indexing"]);
-    expect(mismatch.decision).toBe("blocked");
-    expect(mismatch.reason).toContain("session link");
-    expect(s.state().messages).toHaveLength(2);
+    // A mismatched link fails the integrity check before a suggestion can be returned.
+    expect(s.json(["suggest", "search indexing"], 4)).toEqual({
+      error: { code: "blocked", message: "Cannot verify the previous turn for reuse." },
+    });
+    expect(s.state().messages).toEqual(before);
   }, 10000);
   test("daily briefing includes open work across days and recent outcomes without private content", () => {
     const s = sandbox();

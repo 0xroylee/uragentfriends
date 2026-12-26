@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { AgentRuntime, Friends, FriendsError, HostEnv, Ledger } from "@gettomo/core";
+import { AgentRuntime, Friends, FriendsError, HostEnv, Ledger, status } from "@gettomo/core";
 import { Effect } from "effect";
 import { makePaseoRuntime } from "@gettomo/runtimes";
 import { parseArgs } from "../src/args.ts";
@@ -85,7 +85,400 @@ const sendRpc = async (
   return { result, responses };
 };
 
+const rpcFrame = (method: string, params: object) => ({ jsonrpc: "2.0", id: 1, method, params });
+const spaceRaceAsk = (target: string, requestId: string) =>
+  rpcFrame("spaceAsk", { threadId: "race", target, requestId, prompt: requestId });
+
 describe("gettomo rpc", () => {
+  test("Space claims reject a competing Bot and a stale continuation after the winner completes", async () => {
+    const sb = makeSandbox();
+    const io = { env: sb.env, cwd: sb.workspaceA };
+    expect((await run(["init"], io)).exitCode).toBe(0);
+    const rpc = async (request: object) =>
+      (await sendRpc(sb.env, sb.workspaceA, [request])).responses[0];
+    for (const name of ["alex", "max"]) {
+      expect(
+        await rpc(
+          rpcFrame("ensureBot", { name, role: "Review changes.", model: "codex/gpt-6.2-sol" }),
+        ),
+      ).toMatchObject({ result: { name } });
+    }
+
+    const context = makeContext(parseArgs([], {}), io);
+    try {
+      const ledger = await Effect.runPromise(Effect.provide(Ledger, context.layer));
+      const compete = async (stale: object, winner: object, parentId: number | null) => {
+        let winnerId = 0;
+        const interleaved = {
+          ...ledger,
+          claim: (input: Parameters<typeof ledger.claim>[0]) =>
+            Effect.promise(async () => {
+              expect(input.expectedScopeHead).toBe(parentId);
+              const first = await rpc(winner);
+              expect(first?.result?.task).toMatchObject({ parentId, status: status.completed });
+              winnerId = first?.result?.task.id;
+            }).pipe(Effect.andThen(ledger.claim(input))),
+        };
+        const response = await handleRpcLine(JSON.stringify(stale), {
+          hostId: undefined,
+          exec: (program) =>
+            Effect.provide(Effect.provideService(program, Ledger, interleaved), context.layer),
+          reset: async () => {},
+        });
+        expect(response).toMatchObject({ error: { data: { code: "conflict" } } });
+        return winnerId;
+      };
+
+      const first = await compete(
+        spaceRaceAsk("max", "losing start"),
+        spaceRaceAsk("alex", "start"),
+        null,
+      );
+      const second = await compete(
+        spaceRaceAsk("alex", "stale"),
+        spaceRaceAsk("alex", "current"),
+        first,
+      );
+      expect(await rpc(spaceRaceAsk("alex", "start"))).toMatchObject({
+        result: { task: { id: first } },
+      });
+      expect(
+        await rpc(
+          rpcFrame("resume", {
+            taskId: second,
+            requestId: "foreign",
+            prompt: "Legacy follow-up",
+          }),
+        ),
+      ).toMatchObject({ error: { data: { code: "conflict" } } });
+      expect(await rpc(rpcFrame("spaceThread", { taskId: second }))).toMatchObject({
+        result: { turns: [{ taskId: first }, { taskId: second }] },
+      });
+      expect(await rpc(spaceRaceAsk("alex", "next"))).toMatchObject({
+        result: { task: { parentId: second, status: status.completed } },
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("Space replays completed and pending asks after the Bot provider disappears", async () => {
+    const sb = makeSandbox();
+    const io = { env: sb.env, cwd: sb.workspaceA };
+    expect((await run(["init"], io)).exitCode).toBe(0);
+    const rpc = async (...requests: object[]) =>
+      (await sendRpc(sb.env, sb.workspaceA, requests)).responses;
+    const bot = { name: "alex", role: "Review changes.", model: "codex/gpt-6.2-sol" } as const;
+    const ensure = rpcFrame("ensureBot", bot);
+    const first = spaceRaceAsk(bot.name, "first");
+    const second = spaceRaceAsk(bot.name, "second");
+    const [created, completed, pending] = await rpc(
+      ensure,
+      first,
+      rpcFrame("spaceAsk", { ...second.params, wait: false }),
+    );
+    expect(created).toMatchObject({ result: { name: bot.name } });
+    expect(completed?.result.task.status).toBe(status.completed);
+    expect(pending?.result.task.status).toBe(status.running);
+
+    writeFileSync(sb.scenarioPath, JSON.stringify({ host: "scripted-host-1", providers: [] }));
+    const [saved, replay, collected] = await rpc(ensure, first, second);
+    expect(saved).toEqual(created);
+    expect(replay?.result.task).toEqual(completed?.result.task);
+    expect(collected?.result.task).toMatchObject({
+      id: pending?.result.task.id,
+      parentId: completed?.result.task.id,
+      status: status.completed,
+    });
+
+    const [changed, missing] = await rpc(
+      rpcFrame("ensureBot", { ...bot, role: "Different role." }),
+      rpcFrame("ensureBot", { ...bot, name: "max" }),
+    );
+    expect(changed?.error.data.code).toBe("conflict");
+    expect(missing?.error.data.code).toBe("invalid");
+    const config = join(sb.home, "friends", bot.name, "friend.yaml");
+    writeFileSync(config, "broken");
+    const [damaged] = await rpc(ensure);
+    expect(damaged?.error.data.code).toBe("blocked");
+    expect(readFileSync(config, "utf8")).toBe("broken");
+
+    using db = new Database(`${sb.scenarioPath}.state.db`, { readonly: true });
+    expect(db.query("SELECT message_id FROM messages").all()).toHaveLength(2);
+  });
+
+  test.each([{ role: "Review changes." }, { preset: "engineer" }])(
+    "Space replays a Bot with its original model alias after provider removal (%j)",
+    async (definition) => {
+      const host = "scripted-host-1";
+      const providers = [
+        {
+          id: "codex",
+          label: "Codex",
+          status: "ready",
+          enabled: true,
+          models: [{ id: "real", label: "Real", isDefault: true, aliases: ["fast", "quick"] }],
+        },
+      ];
+      const sb = makeSandbox({ host, providers });
+      const io = { env: sb.env, cwd: sb.workspaceA };
+      expect((await run(["init"], io)).exitCode).toBe(0);
+      const rpc = async (...requests: object[]) =>
+        (await sendRpc(sb.env, sb.workspaceA, requests)).responses;
+      const bot = { ...definition, name: "alex", model: "codex/fast" };
+      const ensure = rpcFrame("ensureBot", bot);
+      const canonical = rpcFrame("ensureBot", { ...bot, model: "codex/real" });
+      const first = spaceRaceAsk(bot.name, "first");
+      const second = spaceRaceAsk(bot.name, "second");
+      const [created, completed, pending] = await rpc(
+        ensure,
+        first,
+        rpcFrame("spaceAsk", { ...second.params, wait: false }),
+      );
+      expect(created).toMatchObject({ result: { name: bot.name } });
+      expect(completed?.result?.task.status).toBe(status.completed);
+      expect(pending?.result?.task.status).toBe(status.running);
+      const configPath = join(sb.home, "friends", bot.name, "friend.yaml");
+      const config = Bun.YAML.parse(readFileSync(configPath, "utf8"));
+      expect(config).toMatchObject({ model: "codex/real" });
+      expect(config).not.toHaveProperty("requestedModel");
+
+      writeFileSync(sb.scenarioPath, JSON.stringify({ host, providers: [] }));
+      const retryByAlias = "role" in definition ? first : second;
+      const retryByCanonical = "role" in definition ? second : first;
+      const [aliased, aliasRetry] = await rpc(ensure, retryByAlias);
+      const [bound, canonicalRetry] = await rpc(canonical, retryByCanonical);
+      expect(aliased).toEqual(created);
+      expect(bound).toEqual(created);
+      const [replay, collected] =
+        "role" in definition ? [aliasRetry, canonicalRetry] : [canonicalRetry, aliasRetry];
+      expect(replay?.result?.task).toEqual(completed?.result?.task);
+      expect(collected?.result?.task).toMatchObject({
+        id: pending?.result?.task.id,
+        parentId: completed?.result?.task.id,
+        status: status.completed,
+      });
+      const next = spaceRaceAsk(bot.name, "next");
+      const [continued] = await rpc(next);
+      expect(continued?.result?.task).toMatchObject({
+        parentId: pending?.result?.task.id,
+        status: status.completed,
+      });
+
+      const [different, newBot, otherSelector] = await rpc(
+        rpcFrame("ensureBot", { ...bot, description: "Different definition" }),
+        rpcFrame("ensureBot", { ...bot, name: "max" }),
+        rpcFrame("ensureBot", { ...bot, model: "codex/quick" }),
+      );
+      expect(different?.error?.data.code).toBe("conflict");
+      expect(newBot?.error?.data.code).toBe("invalid");
+      expect(otherSelector?.error?.data.code).toBe("invalid");
+
+      writeFileSync(sb.scenarioPath, JSON.stringify({ host, providers }));
+      expect((await run(["set", bot.name, "model", "codex/quick"], io)).exitCode).toBe(0);
+      writeFileSync(sb.scenarioPath, JSON.stringify({ host, providers: [] }));
+      const [stale, updated, stable] = await rpc(
+        ensure,
+        rpcFrame("ensureBot", { ...bot, model: "codex/quick" }),
+        canonical,
+      );
+      expect(stale?.error?.data.code).toBe("invalid");
+      expect(updated).toEqual(created);
+      expect(stable).toEqual(created);
+
+      const damagedBinding = readFileSync(configPath, "utf8").replace(
+        JSON.stringify(["codex/real", "codex/quick"]),
+        "{private-binding-test-data",
+      );
+      writeFileSync(configPath, damagedBinding);
+      const [unbound, readable] = await rpc(
+        rpcFrame("ensureBot", { ...bot, model: "codex/quick" }),
+        canonical,
+      );
+      expect(unbound?.error?.data.code).toBe("invalid");
+      expect(JSON.stringify(unbound)).not.toContain("private-binding-test-data");
+      expect(readable).toEqual(created);
+      expect(readFileSync(configPath, "utf8")).toBe(damagedBinding);
+
+      using db = new Database(`${sb.scenarioPath}.state.db`, { readonly: true });
+      expect(db.query("SELECT message_id FROM messages").all()).toHaveLength(3);
+    },
+  );
+
+  test("Space replays recover held claims without resending before or after runtime delivery", async () => {
+    const sb = makeSandbox();
+    const io = { env: sb.env, cwd: sb.workspaceA };
+    expect((await run(["init"], io)).exitCode).toBe(0);
+    const rpc = async (request: object) =>
+      (await sendRpc(sb.env, sb.workspaceA, [request])).responses[0];
+    expect(
+      await rpc(
+        rpcFrame("ensureBot", {
+          name: "alex",
+          role: "Review changes.",
+          model: "codex/gpt-6.2-sol",
+        }),
+      ),
+    ).toMatchObject({ result: { name: "alex" } });
+
+    const context = makeContext(parseArgs([], {}), io);
+    try {
+      const runtime = await Effect.runPromise(Effect.provide(AgentRuntime, context.layer));
+      const ledger = await Effect.runPromise(Effect.provide(Ledger, context.layer));
+      for (const delivered of [false, true]) {
+        const threadId = delivered ? "delivered" : "undelivered";
+        const request = rpcFrame("spaceAsk", {
+          threadId,
+          target: "alex",
+          requestId: "first",
+          prompt: threadId,
+        });
+        const interrupted = {
+          ...runtime,
+          start: (input: Parameters<typeof runtime.start>[0]) =>
+            delivered
+              ? runtime.start(input).pipe(Effect.andThen(Effect.interrupt))
+              : Effect.interrupt,
+        };
+        const lost = await handleRpcLine(JSON.stringify(request), {
+          hostId: undefined,
+          exec: (program) =>
+            Effect.provide(
+              Effect.provideService(program, AgentRuntime, interrupted),
+              context.layer,
+            ),
+          reset: async () => {},
+        });
+        expect(lost).toMatchObject({ error: { code: -32603 } });
+        const recovered = await rpc(request);
+        const task = recovered?.result?.task;
+        expect(task?.status).toBe(delivered ? status.completed : status.uncertain);
+        expect(
+          await Effect.runPromise(ledger.receipt(task.requestScope, task.requestId)),
+        ).toMatchObject({ attempts: 1, status: delivered ? "delivered" : "uncertain" });
+        const next = await rpc(
+          rpcFrame("spaceAsk", { ...request.params, requestId: "next", prompt: "Continue" }),
+        );
+        if (delivered) {
+          expect(next).toMatchObject({
+            result: { task: { parentId: task.id, status: status.completed } },
+          });
+        } else {
+          expect(next).toMatchObject({ error: { data: { code: "conflict" } } });
+        }
+      }
+    } finally {
+      await context.close();
+    }
+  });
+
+  for (const send of [undefined, "uncertain-after"] as const) {
+    test(`Space follow-up recovery survives late sender settlement (${send ?? "confirmed"})`, async () => {
+      const reply = "Recovered follow-up";
+      const sb = makeSandbox({ faults: { send }, replies: [{ match: "Follow up", text: reply }] });
+      const io = { env: sb.env, cwd: sb.workspaceA };
+      await run(["init"], io);
+      const request = spaceRaceAsk("alex", "first");
+      const follow = rpcFrame("spaceAsk", {
+        ...request.params,
+        requestId: "follow",
+        prompt: "Follow up",
+      });
+      const [bot, root] = (
+        await sendRpc(sb.env, sb.workspaceA, [
+          rpcFrame("ensureBot", {
+            name: "alex",
+            role: "Review changes.",
+            model: "codex/gpt-6.2-sol",
+          }),
+          request,
+        ])
+      ).responses;
+      expect(bot).toMatchObject({ result: { name: "alex" } });
+      expect(root).toMatchObject({ result: { task: { status: status.completed } } });
+
+      const context = makeContext(parseArgs([], {}), io);
+      const sent = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      try {
+        const runtime = await Effect.runPromise(Effect.provide(AgentRuntime, context.layer));
+        const held = {
+          ...runtime,
+          send: (input: Parameters<typeof runtime.send>[0]) =>
+            runtime.send(input).pipe(
+              Effect.ensuring(
+                Effect.promise(() => {
+                  sent.resolve();
+                  return release.promise;
+                }),
+              ),
+            ),
+        };
+        const sender = handleRpcLine(JSON.stringify(follow), {
+          hostId: undefined,
+          exec: (program) =>
+            Effect.provide(Effect.provideService(program, AgentRuntime, held), context.layer),
+          reset: async () => {},
+        });
+        const expected = {
+          result: { task: { status: status.completed, result: reply, error: null } },
+        };
+        try {
+          await Promise.race([
+            sent.promise,
+            sender.then(() => {
+              throw new Error("Sender exited before the recovery gate");
+            }),
+          ]);
+          const [recovered] = (await sendRpc(sb.env, sb.workspaceA, [follow])).responses;
+          expect(recovered).toMatchObject(expected);
+        } finally {
+          release.resolve();
+          await sender;
+        }
+        expect(await sender).toMatchObject(expected);
+        const [replayed] = (await sendRpc(sb.env, sb.workspaceA, [follow])).responses;
+        expect(replayed).toMatchObject(expected);
+        using db = new Database(`${sb.scenarioPath}.state.db`, { readonly: true });
+        const agentId = root?.result.task.agentId;
+        expect(db.query("SELECT agent_id FROM messages").all()).toEqual([
+          { agent_id: agentId },
+          { agent_id: agentId },
+        ]);
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  test("a definite Space start failure preserves its operation and permits a fresh request", async () => {
+    const sb = makeSandbox({ faults: { start: "unavailable" } });
+    expect((await run(["init"], { env: sb.env, cwd: sb.workspaceA })).exitCode).toBe(0);
+    const rpc = async (...requests: object[]) =>
+      (await sendRpc(sb.env, sb.workspaceA, requests)).responses;
+    const original = spaceRaceAsk("alex", "first");
+    const [, failed] = await rpc(
+      rpcFrame("ensureBot", { name: "alex", role: "Review changes.", model: "codex/gpt-6.2-sol" }),
+      original,
+    );
+    expect(failed).toMatchObject({
+      result: { delivery: "failed", task: { status: status.failed } },
+    });
+    const failedId = failed?.result.task.id;
+    writeFileSync(sb.scenarioPath, JSON.stringify({ host: "scripted-host-1" }));
+    const [fresh, replay] = await rpc(spaceRaceAsk("alex", "fresh"), original);
+    expect(fresh).toMatchObject({ result: { task: { parentId: null, status: status.completed } } });
+    const freshId = fresh?.result.task.id;
+    expect(freshId).not.toBe(failedId);
+    expect(replay).toMatchObject({
+      result: { delivery: "failed", task: { id: failedId, status: status.failed } },
+    });
+    const [history] = await rpc(rpcFrame("spaceThread", { taskId: freshId }));
+    expect(history).toMatchObject({
+      result: { turns: [{ taskId: failedId }, { taskId: freshId }] },
+    });
+  });
+
   for (const start of ["unavailable", "uncertain-after"] as const) {
     test(`a late ${start} sender cannot undo a concurrent recovery`, async () => {
       const sb = makeSandbox({ faults: { start, inspect: "unavailable" } });

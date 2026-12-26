@@ -6,7 +6,9 @@ import {
   delegatedSlotStatuses,
   type DeliveryReceipt,
   FriendsError,
+  isSdkSpaceScope,
   Ledger,
+  type NewTask,
   receiptStatuses,
   sessionOriginReceipt,
   sessionTurnReceipt,
@@ -330,7 +332,7 @@ const taskEntry = (row: Row): TaskEntry => {
   }
 };
 
-function sessionForTask(handle: Database, task: Task) {
+function sessionForTask(handle: Database, task: Pick<Task, "agentId">) {
   const row = handle
     .query<Row, [string]>("SELECT * FROM sessions WHERE agent_id = ?")
     .get(task.agentId);
@@ -581,6 +583,57 @@ const validateMigrationRows = (handle: Database) => {
   } catch (error) {
     if (isSqliteBusy(error)) throw error;
     throw new Unreadable("invalid ledger records before migration");
+  }
+};
+
+const ownershipConflict = () =>
+  new FriendsError({ code: "conflict", message: "Continue this thread through its owning Space." });
+
+// Claims reserve an agent before its session link exists. A historical attachment
+// or a superseded link must never make that agent available to another owner.
+const checkSessionOwner = (
+  handle: Database,
+  target: NewTask | SessionLink,
+  root: Task | null,
+  scope: string | null,
+) => {
+  const { agentId } = target;
+  const link = sessionForTask(handle, target);
+  if (scope !== null && isSdkSpaceScope(scope)) {
+    if (root === null) {
+      if (
+        !("sessionMode" in target) ||
+        target.sessionMode !== "new" ||
+        link ||
+        handle.query("SELECT 1 FROM tasks WHERE agent_id=? LIMIT 1").get(agentId)
+      )
+        throw ownershipConflict();
+      return;
+    }
+    const owner = link ?? ("origin" in target ? target : null);
+    if (
+      root.requestScope !== scope ||
+      root.sessionMode !== "new" ||
+      root.agentId !== agentId ||
+      root.host !== target.host ||
+      root.friend !== target.friend ||
+      owner?.origin !== "created" ||
+      owner.taskId !== root.id ||
+      owner.host !== root.host ||
+      owner.friend !== root.friend ||
+      !sessionOriginReceipt(root, owner, readReceipt(handle, scope, root.requestId))
+    )
+      throw ownershipConflict();
+    return;
+  }
+  if (root && isSdkSpaceScope(root.requestScope)) throw ownershipConflict();
+  const owners = handle
+    .query<{ request_scope: string }, [string, number | null]>(
+      "SELECT request_scope FROM tasks WHERE agent_id=? OR id=?",
+    )
+    .iterate(agentId, link?.taskId ?? null);
+  for (const row of owners) {
+    if (isSdkSpaceScope(row.request_scope)) throw ownershipConflict();
   }
 };
 
@@ -859,8 +912,24 @@ export const makeSqliteLedger = (
           .transaction(() => {
             const existing = readReceipt(handle, input.scope, input.requestId);
             // Nothing is claimed in a conversation that holds unreadable or inconsistent data.
-            if (existing !== null) checkConversation(handle, existing.taskId);
-            else if (input.task.parentId !== null) checkConversation(handle, input.task.parentId);
+            const source = existing?.taskId ?? input.task.parentId;
+            const root = source === null ? null : checkConversation(handle, source).root;
+            const target = existing ? readTask(handle, existing.taskId) : input.task;
+            if (existing === null || existing.status === "failed" || target.kind === "attached")
+              checkSessionOwner(handle, target, root, input.scope);
+            if (existing === null && input.expectedScopeHead !== undefined) {
+              const head = handle
+                .query<{ id: number }, [string]>(
+                  "SELECT id FROM tasks WHERE request_scope = ? ORDER BY id DESC LIMIT 1",
+                )
+                .get(input.scope);
+              if ((head?.id ?? null) !== input.expectedScopeHead) {
+                throw new FriendsError({
+                  code: "conflict",
+                  message: "Another turn advanced the thread.",
+                });
+              }
+            }
             if (existing !== null) {
               const task = readTask(handle, existing.taskId);
               if (
@@ -881,6 +950,7 @@ export const makeSqliteLedger = (
             const reclaim =
               existing !== null &&
               existing.status === "failed" &&
+              input.expectedScopeHead === undefined &&
               !(
                 input.messageId.startsWith("friends-retry-") &&
                 existing.messageId === input.messageId
@@ -1096,10 +1166,16 @@ export const makeSqliteLedger = (
       use(`check the conversation of task #${id}`, (handle) => checkConversation(handle, id)),
     unsettledOn: (agentId, exceptTaskId) =>
       use("read session tasks", (handle) => unsettledOn(handle, agentId, exceptTaskId)),
-    listTasks: () =>
-      use("list tasks", (handle) =>
-        (handle.query("SELECT * FROM tasks ORDER BY id").all() as Row[]).map(taskEntry),
-      ),
+    listTasks: (scope) =>
+      use("list tasks", (handle) => {
+        const rows =
+          scope === undefined
+            ? handle.query<Row, []>("SELECT * FROM tasks ORDER BY id").all()
+            : handle
+                .query<Row, [string]>("SELECT * FROM tasks WHERE request_scope = ? ORDER BY id")
+                .all(scope);
+        return rows.map(taskEntry);
+      }),
     tasksForSession: (agentId) =>
       use("read session history", (handle) =>
         (
@@ -1174,33 +1250,33 @@ export const makeSqliteLedger = (
         ).map((row) => readTask(handle, row.id)),
       ),
     linkSession: (link) =>
-      use("record the session link", (handle) => {
+      use("record the session link", (handle) =>
         handle
-          .query(
-            `INSERT INTO sessions (agent_id, host, friend, model, task_id, origin, created_at, runtime)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (agent_id) DO NOTHING`,
-          )
-          .run(
-            link.agentId,
-            link.host,
-            link.friend,
-            link.model,
-            link.taskId,
-            link.origin,
-            link.createdAt,
-            link.runtime ?? null,
-          );
-        return readSession(
-          handle.query("SELECT * FROM sessions WHERE agent_id = ?").get(link.agentId) as Row,
-        );
-      }),
+          .transaction(() => {
+            const root = link.taskId === null ? null : checkConversation(handle, link.taskId).root;
+            const scope = link.origin === "created" ? (root?.requestScope ?? null) : null;
+            checkSessionOwner(handle, link, root, scope);
+            handle
+              .query(
+                `INSERT INTO sessions (agent_id, host, friend, model, task_id, origin, created_at, runtime)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (agent_id) DO NOTHING`,
+              )
+              .run(
+                link.agentId,
+                link.host,
+                link.friend,
+                link.model,
+                link.taskId,
+                link.origin,
+                link.createdAt,
+                link.runtime ?? null,
+              );
+            return sessionForTask(handle, link)!;
+          })
+          .immediate(),
+      ),
     session: (agentId) =>
-      use("read the session link", (handle) => {
-        const row = handle
-          .query("SELECT * FROM sessions WHERE agent_id = ?")
-          .get(agentId) as Row | null;
-        return row === null ? null : readSession(row);
-      }),
+      use("read the session link", (handle) => sessionForTask(handle, { agentId })),
     listSessionIds: () =>
       perform("list session identities", () =>
         read([] as string[], (handle) =>

@@ -3,6 +3,7 @@ import { afterAll, beforeEach, beforeAll, describe, expect, test as bunTest } fr
 import {
   existsSync,
   chmodSync,
+  mkdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -12,6 +13,8 @@ import { join } from "node:path";
 
 import { openStore } from "../../packages/channels/src/state.ts";
 import { cliScenarios, trackScenario } from "../../packages/channels/test/channel-test-plan.ts";
+import { sdkSpacePrefix } from "../../packages/platform/src/index.ts";
+import * as sdk from "../../packages/sdk/src/index.ts";
 import { assignmentPlan, bin, buildCli, COORDINATOR_REPLY, sandbox } from "./cli-sandbox.ts";
 
 const coverage = trackScenario(cliScenarios.slack);
@@ -2050,6 +2053,137 @@ describe("Slack CLI", () => {
   );
 
   slackTest(
+    "daily Space briefing stays pinned and survives a lost Slack acknowledgement",
+    async ({ s, start, stop, command, posts, until, emit, hold }) => {
+      const east = "east";
+      const west = "west";
+      const otherCheckout = join(s.dir, "other-checkout");
+      mkdirSync(otherCheckout);
+      const reviewer = sdk.bot({
+        name: "briefing-reviewer",
+        model: "codex/gpt-6.2-sol",
+        preset: sdk.preset.manager,
+      });
+      const runReview = async (cwd: string, host: string) => {
+        s.setScenario({ host });
+        const client = await sdk.space({
+          command: [process.execPath, bin],
+          cwd,
+          env: s.env({}),
+          runtime: sdk.runtime.scripted,
+        });
+        try {
+          const operation = await client.thread({ id: "review", bot: reviewer }).ask({
+            requestId: "review",
+            prompt: "Private Space prompt",
+          });
+          expect(operation.status).toBe(sdk.status.completed);
+          return operation.id;
+        } finally {
+          await client.close();
+        }
+      };
+      const own = await runReview(s.dir, east);
+      const other = await runReview(otherCheckout, east);
+      const remote = await runReview(s.dir, west);
+      s.setScenario({ host: east });
+      const forged = s.json<{ task: { id: number } }>([
+        "ask",
+        "max",
+        "Private CLI prompt",
+        "--request-id",
+        sdkSpacePrefix(s.dir, sdk.runtime.scripted, east) + "forged",
+      ]).task.id;
+      expect(await command("slack", "briefing", "00:00", "--space")).toMatchObject({
+        briefing: "00:00",
+        briefingScope: "space",
+      });
+      const daily = () => posts.filter((post) => post["channel"] === "U1");
+      const completed = (id: number) => "Completed (1) · #" + id + " [" + reviewer.name + "]";
+
+      s.setScenario({ host: west });
+      await start();
+      emit({ channel: "D11", text: "tasks", ts: "110.1" });
+      await until(() => posts.some((post) => post["thread_ts"] === "110.1"));
+      await Bun.sleep(1100);
+      expect(daily()).toHaveLength(0);
+      await stop();
+
+      s.setScenario({ host: east });
+      const response = hold(completed(own));
+      try {
+        await start();
+        await until(() => daily().length === 1);
+        await response.reached;
+        await stop("SIGKILL");
+      } finally {
+        response.release();
+      }
+      expect(daily()[0]?.["text"]).toContain(completed(own));
+      expect(daily()[0]?.["text"]).not.toMatch(
+        new RegExp("#(" + [other, remote, forged].join("|") + ")\\b"),
+      );
+      expect(daily()[0]?.["text"]).not.toContain("Private");
+      expectPlain(daily()[0]);
+
+      s.setScenario({ host: west });
+      await command("slack", "briefing", "00:00", "--space");
+      await start();
+      await until(() => daily().length === 2);
+      expect(daily()[1]?.["text"]).toContain(completed(remote));
+      await stop();
+
+      s.setScenario({ host: east });
+      await command("slack", "briefing", "00:00", "--space");
+      await start();
+      emit({ channel: "D11", text: "briefing", ts: "110.2" });
+      await until(() => posts.some((post) => post["thread_ts"] === "110.2"));
+      expect(daily()).toHaveLength(2);
+      await command("slack", "briefing", "00:00");
+      await until(() => daily().length === 3);
+      expect(daily()[2]?.["text"]).toContain("Completed (4)");
+    },
+  );
+
+  slackTest(
+    "daily Space briefing keeps legacy preferences readable and honors rollback and re-pairing",
+    async ({ s, command, start, stop, posts, until }) => {
+      using db = new Database(join(s.home, "slack.db"));
+      db.exec("PRAGMA busy_timeout=3000");
+      const legacy = () => db.query("SELECT briefing,lastBriefing FROM pairing").get();
+      const home = { briefing: "08:00", lastBriefing: "2000-01-01" };
+      db.run("UPDATE pairing SET briefing=?,lastBriefing=?", [home.briefing, home.lastBriefing]);
+      expect((await command("slack", "status")).briefing).toBe(home.briefing);
+      const schedule = () => command("slack", "briefing", "00:00", "--space");
+      const disabled = { ...home, briefing: null };
+      await schedule();
+      expect(legacy()).toEqual(disabled);
+      await start();
+      await until(() => posts.some((post) => post["channel"] === "U1"));
+      await stop();
+      expect(legacy()).toEqual(disabled);
+      await command("slack", "briefing", "off");
+      expect(legacy()).toEqual(disabled);
+
+      // These are the previous CLI's writes, including off when the legacy time is already NULL.
+      await schedule();
+      db.run("UPDATE pairing SET briefing=NULL");
+      expect((await command("slack", "status")).briefing).toBeNull();
+      await schedule();
+      db.run("UPDATE pairing SET briefing=?", [home.briefing]);
+      expect(legacy()).toEqual(home);
+      expect(await command("slack", "status")).not.toHaveProperty("briefingScope");
+      await schedule();
+      await command("slack", "disconnect");
+      expect((await command("slack", "connect", "--owner", "U1")).briefing).toBeNull();
+      expect(db.query("SELECT 1 FROM space_briefings").get()).toBeNull();
+      await schedule();
+      await start();
+      await until(() => posts.filter((post) => post["channel"] === "U1").length === 2);
+    },
+  );
+
+  slackTest(
     "daily briefing preserves an unreadable schedule and refuses execution",
     async ({ s, command }) => {
       await command("slack", "briefing", "08:00");
@@ -2092,26 +2226,29 @@ describe("Slack CLI", () => {
     },
   );
 
-  slackTest(
-    "daily briefing rejects an impossible last delivery date without overwriting it or sending",
-    async ({ s, start, posts, until, disconnected }) => {
-      await start();
-      const db = new Database(join(s.home, "slack.db"));
-      try {
-        db.exec(
-          "PRAGMA busy_timeout=3000; UPDATE pairing SET lastBriefing='2000-02-31',briefing='00:00'",
-        );
+  for (const scoped of [false, true]) {
+    slackTest(
+      "daily briefing rejects an impossible " + (scoped ? "Space" : "home") + " delivery date",
+      async ({ s, start, command, posts, until, disconnected }) => {
+        if (scoped) {
+          await command("slack", "briefing", "00:00", "--space");
+          await command("slack", "briefing", "off");
+        }
+        await start();
+        using db = new Database(join(s.home, "slack.db"));
+        db.exec("PRAGMA busy_timeout=3000");
+        const day = "2000-02-31";
+        if (scoped) db.run("UPDATE space_briefings SET lastBriefing=?, time='00:00'", [day]);
+        else db.run("UPDATE pairing SET lastBriefing=?, briefing='00:00'", [day]);
         await until(() => disconnected() || posts.length > 0);
         expect(posts).toHaveLength(0);
         expect(s.run(["slack", "status"]).status).toBe(4);
-        expect(db.query("SELECT lastBriefing FROM pairing").get()).toEqual({
-          lastBriefing: "2000-02-31",
-        });
-      } finally {
-        db.close();
-      }
-    },
-  );
+        expect(s.run(["slack", "briefing", "off"]).status).toBe(4);
+        const table = scoped ? "space_briefings" : "pairing";
+        expect(db.query("SELECT lastBriefing FROM " + table).get()).toEqual({ lastBriefing: day });
+      },
+    );
+  }
 
   slackTest(
     "status-only groups never publish model-generated dependency names or reasons",

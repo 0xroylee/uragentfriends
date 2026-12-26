@@ -75,6 +75,8 @@ export interface ClaimInput {
   readonly messageId: string;
   readonly task: NewTask;
   readonly now: string;
+  /** An append must still have this scope head when claimed. Its request IDs are single-use. */
+  readonly expectedScopeHead?: number | null | undefined;
   /**
    * An assignment slot. A new or retried claim is refused once the slot holds a rejection.
    * With `limit`, it is also refused while that many assignments of the same turn are in
@@ -181,7 +183,7 @@ export class Ledger extends Context.Service<
       agentId: string,
       exceptTaskId: number | null,
     ) => Effect.Effect<Task | null, FriendsError>;
-    readonly listTasks: () => Effect.Effect<ReadonlyArray<TaskEntry>, FriendsError>;
+    readonly listTasks: (scope?: string) => Effect.Effect<ReadonlyArray<TaskEntry>, FriendsError>;
     /** Complete per-session history, newest task ID first. Origin is internal routing metadata. */
     readonly tasksForSession: (
       agentId: string,

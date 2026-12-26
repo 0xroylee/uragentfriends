@@ -83,6 +83,8 @@ The starter team includes Alex and Max. This example [adds Luna](docs/groups.md)
 
 ## docs
 
+[TypeScript SDK usage](packages/sdk/README.md)
+
 [all guides](docs/README.md) · [glossary](GLOSSARY.md) · [quick start](docs/quick-start.md) · <a name="find-the-right-friend" href="docs/sessions.md#find-the-right-friend">suggestions</a> · [session reuse](docs/sessions.md) · [teams](docs/groups.md) · [scheduling](docs/coordinator.md#queue-work-explicitly) · [configuration](docs/configuration.md) · <a name="what-is-not-protected" href="docs/configuration.md#what-is-not-protected">permissions and privacy</a> · [Slack](docs/slack.md) · [Telegram](docs/bots.md#telegram) · [Discord](docs/bots.md#discord) · [GitHub delivery](docs/terminal-runtimes.md#deliver-edits-as-a-pull-request) · [changelog](CHANGELOG.md)
 
 ## milestones

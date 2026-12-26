@@ -1,8 +1,12 @@
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
-import { nameProblem } from "@gettomo/core";
+import { isSdkSpacePrefix, nameProblem } from "@gettomo/core";
 import { createPrivateDatabaseFile, openExistingDatabase } from "@gettomo/platform";
-import { latestChannelVersion, migrateChannelStore } from "./state-migrations.ts";
+import {
+  enableSpaceBriefings,
+  latestChannelVersion,
+  migrateChannelStore,
+} from "./state-migrations.ts";
 import {
   type Activity,
   type Binding,
@@ -125,7 +129,30 @@ export function openStore(home: string, network: Network = "slack", inspect = fa
     }
     if (!inspect) db.exec("PRAGMA secure_delete=ON;");
     if (!inspect || storedVersion !== latest) migrateChannelStore(db, network);
-    const savedPairing = () => db.query<Pairing, []>("SELECT * FROM pairing").get();
+    const savedPairing = (): Pairing | null => {
+      if (
+        !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='space_briefings'").get()
+      )
+        return db.query<Pairing, []>("SELECT * FROM pairing").get();
+      // Read the home and Space settings in one snapshot, even during a switch.
+      const row = db
+        .query<Pairing & { scope: string | null; time: string | null; day: string | null }, []>(
+          `SELECT p.*,s.scope,s.time,s.lastBriefing AS day FROM pairing p
+         LEFT JOIN space_briefings s ON s.pairing=p.id AND s.time IS NOT NULL`,
+        )
+        .get();
+      if (!row) return null;
+      const { scope, time, day, ...p } = row;
+      if (time === null) return p;
+      if (
+        !scope ||
+        !isSdkSpacePrefix(scope) ||
+        p.briefing !== null ||
+        (p.lastBriefing !== null && !validDay(p.lastBriefing))
+      )
+        throw new Error("Unreadable briefing preferences");
+      return { ...p, briefingSpace: scope, briefing: time, lastBriefing: day };
+    };
     const damagedDM = (p: Pairing) => {
       const saved = savedPairing();
       return (
@@ -188,6 +215,32 @@ export function openStore(home: string, network: Network = "slack", inspect = fa
       const p = routingPairing();
       return network === "discord" && p && !readableCredential(p) ? null : p;
     };
+    const setBriefing = (p: Pairing, time: string | null, scope?: string) =>
+      db
+        .transaction(() => {
+          const saved = savedPairing();
+          if (
+            saved?.id !== p.id ||
+            saved.briefing !== p.briefing ||
+            saved.briefingSpace !== p.briefingSpace
+          )
+            return false;
+          if (damagedPreferences(saved).some((key) => key === "briefing" || key === "lastBriefing"))
+            throw new Error("Unreadable briefing preferences");
+          if (scope) enableSpaceBriefings(db);
+          db.run("UPDATE pairing SET briefing=? WHERE id=?", [scope ? null : time, p.id]);
+          if (scope) {
+            db.run(
+              `INSERT INTO space_briefings(pairing,scope,time) VALUES(?,?,?)
+            ON CONFLICT(pairing,scope) DO UPDATE SET time=excluded.time`,
+              [p.id, scope, time],
+            );
+            if (damagedPreferences(savedPairing()!).includes("lastBriefing"))
+              throw new Error("Unreadable Space delivery date");
+          }
+          return true;
+        })
+        .immediate();
     const identities = () =>
       network === "discord"
         ? db.query<Identity, []>("SELECT * FROM identities ORDER BY bot").all()
@@ -786,6 +839,7 @@ export function openStore(home: string, network: Network = "slack", inspect = fa
         approvals: p.approvals === 1,
         suggestions: p.suggestions === 1,
         briefing: p.briefing,
+        ...(p.briefing && p.briefingSpace ? { briefingScope: "space" as const } : {}),
         bindings,
         problem: p.problem,
         ...discord,
@@ -796,6 +850,7 @@ export function openStore(home: string, network: Network = "slack", inspect = fa
       network,
       db,
       current,
+      setBriefing,
       routingPairing,
       damagedPairing,
       damagedDM,

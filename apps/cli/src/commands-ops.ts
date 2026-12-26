@@ -85,7 +85,7 @@ export const bridgeCommand = (first: "bridge" | "daemon"): Command => ({
 export const channelCommand = (network: "slack" | "telegram" | "discord"): Command => ({
   flags: {
     values: network === "discord" ? ["owner", "dm", "friend", "activity"] : ["owner", "dm"],
-    booleans: ["share-results", "yes", "non-interactive", "replace"],
+    booleans: ["share-results", "yes", "non-interactive", "replace", "space"],
     lists: ["bind"],
   },
   help: network,
@@ -97,6 +97,7 @@ export const channelCommand = (network: "slack" | "telegram" | "discord"): Comma
         owner: parsed.values.get("owner"),
         dm: parsed.values.get("dm"),
         share: parsed.booleans.has("share-results"),
+        space: parsed.booleans.has("space"),
         friend: parsed.values.get("friend"),
         activity: parsed.values.get("activity"),
         env: io.env,
@@ -129,7 +130,8 @@ export const channelCommand = (network: "slack" | "telegram" | "discord"): Comma
                     " • suggestions: " +
                     (data.suggestions ? "on" : "off") +
                     " • daily briefing: " +
-                    (data.briefing ?? "off"),
+                    (data.briefing ?? "off") +
+                    (data.briefingScope ? " (Space)" : ""),
                 ]),
             ...(data.bindings ?? []).map(
               (b) =>

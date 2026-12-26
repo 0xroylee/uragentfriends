@@ -1,11 +1,16 @@
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { preset, rpcMethod, runtime } from "./choices.js";
 import { isTomoErrorCode, TomoError, type TomoErrorCode } from "./errors.js";
 import type {
   AskParams,
   CreateTomoClientOptions,
+  EnsureBotParams,
   ResumeParams,
+  SpaceAskParams,
+  SpaceResumeParams,
+  TomoBriefing,
   TomoCatalog,
   TomoClient,
   TomoRuntimeName,
@@ -14,13 +19,7 @@ import type {
   TomoTurnReport,
 } from "./types.js";
 
-const RUNTIMES: ReadonlySet<TomoRuntimeName> = new Set([
-  "paseo",
-  "orca",
-  "herdr",
-  "rex",
-  "scripted",
-]);
+const RUNTIMES: ReadonlySet<unknown> = new Set<TomoRuntimeName>(Object.values(runtime));
 const SDK_REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,123}$/u;
 const MAX_RPC_LINE_BYTES = 1_048_576;
 const DEFAULT_TURN_TIMEOUT_MS = 60_000;
@@ -54,9 +53,17 @@ const validatePaseoUrl = (raw: string): void => {
   }
 };
 
-const buildSpawnCommand = (
-  options: CreateTomoClientOptions,
-): { readonly bin: string; readonly args: string[] } => {
+export function prepareRpcConnection(options: CreateTomoClientOptions) {
+  const invalidOptions = checkKeys(options, [
+    "cwd",
+    "home",
+    "runtime",
+    "paseoUrl",
+    "hostId",
+    "command",
+    "env",
+  ]);
+  if (invalidOptions) throw invalidOptions;
   if (
     typeof options.cwd !== "string" ||
     options.cwd.trim() === "" ||
@@ -73,14 +80,11 @@ const buildSpawnCommand = (
   ) {
     throw new TomoError("invalid", "home must be a non-empty path without control characters.");
   }
-  if (
-    options.runtime !== undefined &&
-    (typeof options.runtime !== "string" || !RUNTIMES.has(options.runtime))
-  ) {
+  if (options.runtime !== undefined && !RUNTIMES.has(options.runtime)) {
     throw new TomoError("invalid", "Unsupported runtime selection.");
   }
   if (options.paseoUrl !== undefined) {
-    if (options.runtime !== undefined && options.runtime !== "paseo") {
+    if (options.runtime !== undefined && options.runtime !== runtime.paseo) {
       throw new TomoError("usage", "paseoUrl applies only when runtime is paseo.");
     }
     if (typeof options.paseoUrl !== "string") throw new TomoError("invalid", "Invalid paseoUrl.");
@@ -121,9 +125,14 @@ const buildSpawnCommand = (
   if (options.home !== undefined) rpcArgs.push("--home", options.home);
   if (options.runtime !== undefined) rpcArgs.push("--runtime", options.runtime);
   if (options.paseoUrl !== undefined) rpcArgs.push("--paseo-url", options.paseoUrl);
-  if (options.hostId !== undefined) rpcArgs.push("--host-id", options.hostId);
-  return { bin: bin!, args: rpcArgs };
-};
+  return {
+    bin: bin!,
+    args: rpcArgs,
+    cwd: options.cwd,
+    env: { ...(options.env ?? process.env) },
+    hostId: options.hostId,
+  } as const;
+}
 
 const validatePositiveInt = (value: number, label: string, max?: number): void => {
   if (
@@ -141,9 +150,22 @@ const validatePositiveInt = (value: number, label: string, max?: number): void =
   }
 };
 
+type RpcResults = {
+  [rpcMethod.catalog]: TomoCatalog;
+  [rpcMethod.ask]: TomoTurnReport;
+  [rpcMethod.resume]: TomoTurnReport;
+  [rpcMethod.thread]: TomoThreadView;
+  [rpcMethod.stop]: TomoStopResult;
+  [rpcMethod.ensureBot]: { readonly name: string };
+  [rpcMethod.spaceAsk]: TomoTurnReport;
+  [rpcMethod.spaceResume]: TomoTurnReport;
+  [rpcMethod.spaceThread]: TomoThreadView;
+  [rpcMethod.spaceBriefing]: TomoBriefing;
+};
+
 interface PendingCall {
   readonly id: number;
-  readonly method: "catalog" | "ask" | "resume" | "thread" | "stop";
+  readonly method: keyof RpcResults;
   readonly mutating: boolean;
   readonly params: Record<string, unknown>;
   readonly deadlineMs: number;
@@ -200,22 +222,36 @@ const codeFromRpcNumber = (rpcCode: number): TomoErrorCode => {
   }
 };
 
+interface RpcClient extends TomoClient {
+  ensureBot(params: EnsureBotParams): Promise<RpcResults[typeof rpcMethod.ensureBot]>;
+  spaceAsk(params: SpaceAskParams): Promise<TomoTurnReport>;
+  spaceResume(params: SpaceResumeParams): Promise<TomoTurnReport>;
+  spaceThread(params: { readonly taskId: number }): Promise<TomoThreadView>;
+  spaceBriefing(params: Record<string, never>): Promise<TomoBriefing>;
+}
+
+const turnTimeout = ({ wait, timeoutMs }: Pick<AskParams, "wait" | "timeoutMs">): number => {
+  if (wait !== undefined && typeof wait !== "boolean")
+    throw new TomoError("usage", "wait must be a boolean.");
+  const duration = timeoutMs === undefined ? DEFAULT_TURN_TIMEOUT_MS : timeoutMs;
+  validatePositiveInt(duration, "timeoutMs", MAX_TIMEOUT_MS);
+  return duration;
+};
+
 export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
-  const invalidOptions = checkKeys(options, [
-    "cwd",
-    "home",
-    "runtime",
-    "paseoUrl",
-    "hostId",
-    "command",
-    "env",
-  ]);
-  if (invalidOptions) throw invalidOptions;
-  const { bin, args } = buildSpawnCommand(options);
+  return createRpcClient(options);
+}
+
+export function createRpcClient(options: CreateTomoClientOptions): RpcClient {
+  return spawnRpcClient(prepareRpcConnection(options));
+}
+
+export function spawnRpcClient(connection: ReturnType<typeof prepareRpcConnection>): RpcClient {
+  const { bin, args, cwd, env, hostId } = connection;
   const encoder = new TextEncoder();
-  const child = spawn(bin, args, {
-    cwd: options.cwd,
-    env: options.env ? { ...options.env } : process.env,
+  const child = spawn(bin, hostId === undefined ? args : [...args, "--host-id", hostId], {
+    cwd,
+    env,
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -507,19 +543,19 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
     failTransport(`GetTomo RPC worker exited unexpectedly (${status}).`);
   });
 
-  const enqueue = <T>(
-    method: PendingCall["method"],
+  const enqueue = <Method extends keyof RpcResults>(
+    method: Method,
     params: Record<string, unknown>,
     mutating: boolean,
     timeoutMs: number,
-  ): Promise<T> => {
+  ): Promise<RpcResults[Method]> => {
     if (closing) {
       return Promise.reject(new TomoError("unavailable", "TomoClient is closed."));
     }
     if (deadReason !== null) {
       return Promise.reject(new TomoError("unavailable", deadReason.message));
     }
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<RpcResults[Method]>((resolve, reject) => {
       queue.push({
         id: nextId++,
         method,
@@ -527,7 +563,7 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
         params,
         deadlineMs: timeoutMs + SAFETY_GRACE_MS,
         written: false,
-        resolve: (val) => resolve(val as T),
+        resolve: (val) => resolve(val as RpcResults[Method]),
         reject,
       });
       pump();
@@ -570,11 +606,11 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
     if (deadReason !== null) return new TomoError("unavailable", deadReason.message);
     return null;
   };
-  const api: TomoClient = {
+  const api: RpcClient = {
     catalog(): Promise<TomoCatalog> {
       const closed = checkOpen();
       if (closed !== null) return Promise.reject(closed);
-      return enqueue<TomoCatalog>("catalog", {}, false, READ_RPC_TIMEOUT_MS);
+      return enqueue(rpcMethod.catalog, {}, false, READ_RPC_TIMEOUT_MS);
     },
 
     ask(params: AskParams): Promise<TomoTurnReport> {
@@ -603,11 +639,9 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
       if (typeof params.requestId !== "string" || !SDK_REQUEST_ID.test(params.requestId)) {
         return Promise.reject(new TomoError("invalid", "Invalid requestId format."));
       }
-      if (params.wait !== undefined && typeof params.wait !== "boolean")
-        return Promise.reject(new TomoError("usage", "wait must be a boolean."));
-      const timeoutMs = params.timeoutMs === undefined ? DEFAULT_TURN_TIMEOUT_MS : params.timeoutMs;
+      let timeoutMs: number;
       try {
-        validatePositiveInt(timeoutMs, "timeoutMs", MAX_TIMEOUT_MS);
+        timeoutMs = turnTimeout(params);
       } catch (err) {
         return Promise.reject(err);
       }
@@ -640,7 +674,7 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
           return Promise.reject(new TomoError("usage", "Invalid threadContext."));
         wireParams["threadContext"] = params.threadContext;
       }
-      return enqueue<TomoTurnReport>("ask", wireParams, true, timeoutMs);
+      return enqueue(rpcMethod.ask, wireParams, true, timeoutMs);
     },
 
     resume(params: ResumeParams): Promise<TomoTurnReport> {
@@ -677,11 +711,9 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
           return Promise.reject(new TomoError("invalid", "Invalid requestId format."));
         }
       }
-      if (params.wait !== undefined && typeof params.wait !== "boolean")
-        return Promise.reject(new TomoError("usage", "wait must be a boolean."));
-      const timeoutMs = params.timeoutMs === undefined ? DEFAULT_TURN_TIMEOUT_MS : params.timeoutMs;
+      let timeoutMs: number;
       try {
-        validatePositiveInt(timeoutMs, "timeoutMs", MAX_TIMEOUT_MS);
+        timeoutMs = turnTimeout(params);
       } catch (err) {
         return Promise.reject(err);
       }
@@ -700,7 +732,7 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
       if (params.requestId !== undefined) wireParams["requestId"] = params.requestId;
       if (params.wait !== undefined) wireParams["wait"] = params.wait;
       if (params.limit !== undefined) wireParams["limit"] = params.limit;
-      return enqueue<TomoTurnReport>("resume", wireParams, true, timeoutMs);
+      return enqueue(rpcMethod.resume, wireParams, true, timeoutMs);
     },
 
     thread(taskId: number): Promise<TomoThreadView> {
@@ -711,7 +743,7 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
       } catch (err) {
         return Promise.reject(err);
       }
-      return enqueue<TomoThreadView>("thread", { taskId }, false, READ_RPC_TIMEOUT_MS);
+      return enqueue(rpcMethod.thread, { taskId }, false, READ_RPC_TIMEOUT_MS);
     },
 
     stop(taskId: number): Promise<TomoStopResult> {
@@ -722,7 +754,69 @@ export function createTomoClient(options: CreateTomoClientOptions): TomoClient {
       } catch (err) {
         return Promise.reject(err);
       }
-      return enqueue<TomoStopResult>("stop", { taskId }, true, READ_RPC_TIMEOUT_MS);
+      return enqueue(rpcMethod.stop, { taskId }, true, READ_RPC_TIMEOUT_MS);
+    },
+
+    async ensureBot(params) {
+      const closed = checkOpen();
+      if (closed !== null) throw closed;
+      const invalid = checkKeys(params, ["name", "model", "preset", "role", "description"]);
+      if (invalid) throw invalid;
+      if (
+        params.preset !== undefined &&
+        params.preset !== preset.manager &&
+        params.preset !== preset.engineer
+      ) {
+        throw new TomoError("invalid", "Unsupported Bot preset.");
+      }
+      if ((params.preset === undefined) === (params.role === undefined)) {
+        throw new TomoError("usage", "Provide exactly one of preset or role.");
+      }
+      return enqueue(rpcMethod.ensureBot, params, true, READ_RPC_TIMEOUT_MS);
+    },
+
+    async spaceAsk(params) {
+      const closed = checkOpen();
+      if (closed !== null) throw closed;
+      const invalid = checkKeys(params, [
+        "threadId",
+        "groupId",
+        "target",
+        "requestId",
+        "prompt",
+        "wait",
+        "timeoutMs",
+      ]);
+      if (invalid) throw invalid;
+      const timeoutMs = turnTimeout(params);
+      return enqueue(rpcMethod.spaceAsk, { ...params, timeoutMs }, true, timeoutMs);
+    },
+
+    async spaceResume(params) {
+      const closed = checkOpen();
+      if (closed !== null) throw closed;
+      const invalid = checkKeys(params, ["taskId", "wait", "timeoutMs"]);
+      if (invalid) throw invalid;
+      validatePositiveInt(params.taskId, "taskId");
+      const timeoutMs = turnTimeout(params);
+      return enqueue(rpcMethod.spaceResume, { ...params, timeoutMs }, false, timeoutMs);
+    },
+
+    async spaceThread(params) {
+      const closed = checkOpen();
+      if (closed !== null) throw closed;
+      const invalid = checkKeys(params, ["taskId"]);
+      if (invalid) throw invalid;
+      validatePositiveInt(params.taskId, "taskId");
+      return enqueue(rpcMethod.spaceThread, params, false, READ_RPC_TIMEOUT_MS);
+    },
+
+    async spaceBriefing(params) {
+      const closed = checkOpen();
+      if (closed !== null) throw closed;
+      const invalid = checkKeys(params, []);
+      if (invalid) throw invalid;
+      return enqueue(rpcMethod.spaceBriefing, params, false, READ_RPC_TIMEOUT_MS);
     },
 
     close,

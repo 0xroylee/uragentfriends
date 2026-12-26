@@ -4,6 +4,7 @@ import { FriendsError, failWith } from "./errors.ts";
 import {
   type DeliveryReceipt,
   isGroupTarget,
+  isSdkSpaceScope,
   type ProjectNote,
   type SessionAccess,
   type Task,
@@ -120,6 +121,8 @@ interface DispatchInput {
   readonly access: SessionAccess;
   readonly requireSameCwd?: boolean | undefined;
   readonly guard?: AssignmentGuard;
+  readonly expectedHost?: string | undefined;
+  readonly expectedScopeHead?: number | null | undefined;
   /** A fixed message ID, so a repeated owner request can find the attempt it made. */
   readonly messageId?: string;
   readonly session:
@@ -230,12 +233,16 @@ export const dispatch = (
     const runtimeHost =
       input.session.mode === "existing"
         ? yield* requireHost(input.session.host, `session ${input.session.agentId}`)
-        : yield* runtime.host();
+        : input.expectedHost === undefined
+          ? yield* runtime.host()
+          : yield* requireHost(input.expectedHost, "Original space");
+    if (input.expectedHost !== undefined && runtimeHost !== input.expectedHost)
+      return yield* failWith("conflict", "Runtime host mismatch.");
     let lastMessageId: string | undefined;
     if (
       input.session.mode === "existing" &&
       runtime.validateSession &&
-      (!prior || prior.status === "failed")
+      (!prior || (prior.status === "failed" && input.expectedScopeHead === undefined))
     ) {
       // A retry keeps its old task number, so task order cannot tell us
       // which message ran last. Let the runtime reconcile all delivered IDs.
@@ -276,6 +283,7 @@ export const dispatch = (
         sessionMode: input.session.mode,
       },
       guard: input.guard,
+      expectedScopeHead: input.expectedScopeHead,
     });
     if (claim._tag === "Cancelled") return yield* Effect.fail(cancelledError());
     if (claim._tag === "AtCapacity")
@@ -541,10 +549,92 @@ export const withWorkspace = (report: TurnReport) =>
     return state?.workspace ? { ...report, workspace: state.workspace } : report;
   });
 
+export interface SpaceCollect {
+  readonly scope: string;
+  readonly rootTaskId: number;
+  readonly host: string;
+  readonly wait: boolean;
+  readonly deadlineMs: number;
+}
+
+const SPACE_RECOVERY_PROBE_MS = 2_000;
+
+const probeSpaceFollowup = (task: Task, receipt: DeliveryReceipt, collect: SpaceCollect) =>
+  Effect.gen(function* () {
+    const ledger = yield* Ledger;
+    const runtime = yield* AgentRuntime;
+    const host = yield* HostEnv;
+    const session = yield* ledger.session(task.agentId);
+    if (
+      receipt.taskId !== task.id ||
+      receipt.agentId !== task.agentId ||
+      !receipt.messageId ||
+      session?.taskId !== collect.rootTaskId ||
+      session.host !== task.host ||
+      session.friend !== task.friend ||
+      session.runtime !== sessionRuntime(runtime.name)
+    )
+      return yield* failWith("blocked", "Follow-up delivery does not match its Space session.");
+
+    const deadline = Math.min(collect.deadlineMs, Date.now() + SPACE_RECOVERY_PROBE_MS);
+    const budget = deadline - Date.now();
+    if (budget <= 0) return null;
+    const visible = Effect.gen(function* () {
+      yield* requireHost(task.host, `task #${task.id}`);
+      const live = yield* runtime.inspect(task.agentId);
+      if (live === null) return false;
+      if (live.agentId !== task.agentId || live.cwd !== host.cwd)
+        return yield* failWith("conflict", "Session no longer visible in this workspace.");
+      if (live.access === "edit" || live.workspace !== undefined)
+        return yield* failWith(
+          "conflict",
+          "Session access mismatch; RPC supports read-only sessions only.",
+        );
+      return true;
+    });
+    const probe = yield* Effect.gen(function* () {
+      if (!(yield* visible)) return null;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      const outcome = yield* runtime
+        .awaitTurn(task.agentId, collect.wait ? remaining : 0, receipt.messageId)
+        .pipe(
+          Effect.catch((error) =>
+            error.code === "uncertain" || error.code === "unavailable" || error.code === "not-found"
+              ? Effect.succeed(null)
+              : Effect.fail(error),
+          ),
+        );
+      return outcome?.status === "completed" && (yield* visible) ? outcome : null;
+    }).pipe(Effect.timeoutOption(Duration.millis(budget)));
+    if (Option.isNone(probe) || probe.value === null) return null;
+
+    // Space claims never reclaim their receipt, and settlement protects a confirmed
+    // delivery from a late uncertainty write by the original sender.
+    const confirmed = yield* ledger.settleReceipt({
+      scope: task.requestScope,
+      requestId: task.requestId,
+      status: "delivered",
+      detail: null,
+      now: host.now(),
+    });
+    const completion = { status: "completed", result: probe.value.text, error: null } as const;
+    let current = confirmed.task;
+    if (current.status === "dispatching" || current.status === "uncertain")
+      current = yield* ledger.updateTask(task.id, completion, host.now(), current);
+    // The original sender may have recorded running while the probe was completing.
+    if (awaitable(current))
+      current = yield* ledger.updateTask(task.id, completion, host.now(), current);
+    return current;
+  });
+
 /** Use the receipt for follow-ups or inspect the pre-assigned new session. Never resend. */
 export const reconcile = (
   task: Task,
-  options?: { readonly requireSameCwd?: boolean | undefined },
+  options?: {
+    readonly requireSameCwd?: boolean | undefined;
+    readonly spaceCollect?: SpaceCollect | undefined;
+  },
 ) =>
   Effect.gen(function* () {
     const ledger = yield* Ledger;
@@ -552,7 +642,23 @@ export const reconcile = (
     const registry = yield* FriendRegistry;
     const host = yield* HostEnv;
     if (task.sessionMode === "existing") {
-      const receipt = yield* ledger.receipt(task.requestScope, task.requestId);
+      let receipt = yield* ledger.receipt(task.requestScope, task.requestId);
+      const collect = options?.spaceCollect;
+      if (
+        collect &&
+        task.kind === "followup" &&
+        task.requestScope === collect.scope &&
+        isSdkSpaceScope(collect.scope) &&
+        task.host === collect.host &&
+        (receipt?.status === "sending" || receipt?.status === "uncertain")
+      ) {
+        const recovered = yield* probeSpaceFollowup(task, receipt, collect);
+        if (recovered !== null) return recovered;
+        // The sender can settle while the probe runs, including when it times out.
+        receipt = yield* ledger.receipt(task.requestScope, task.requestId);
+        task = yield* ledger.getTask(task.id);
+        if (task.status !== "dispatching" && task.status !== "uncertain") return task;
+      }
       if (
         (task.kind === "followup" || task.kind === "synthesis") &&
         receipt?.status === "delivered"

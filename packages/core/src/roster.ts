@@ -19,9 +19,18 @@ const configOf = (profile: FriendProfile): FriendConfig => ({
   name: profile.name,
   preset: profile.preset,
   model: profile.model,
+  requestedModel: profile.requestedModel,
   description: profile.description,
   ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}),
   createdAt: profile.createdAt,
+});
+
+const modelBinding = (
+  model: string,
+  selector?: string,
+): Pick<FriendConfig, "model" | "requestedModel"> => ({
+  model,
+  requestedModel: selector === model ? undefined : selector,
 });
 
 export const checkName = (kind: "friend" | "group", name: string) => {
@@ -94,7 +103,7 @@ export interface CreateFriendInput {
   readonly avatar?: string | undefined;
 }
 
-export const createFriend = (input: CreateFriendInput) =>
+export const createFriend = (input: CreateFriendInput, options?: { readonly ensure?: boolean }) =>
   Effect.gen(function* () {
     const registry = yield* FriendRegistry;
     const host = yield* HostEnv;
@@ -118,21 +127,42 @@ export const createFriend = (input: CreateFriendInput) =>
     if (input.avatar !== undefined && !isValidAvatar(input.avatar)) {
       return yield* failWith("invalid", AVATAR_REQUIREMENT);
     }
-    const model = yield* validateModel(input.model);
+    const saved = options?.ensure
+      ? yield* Effect.catchIf(
+          registry.readFriend(input.name),
+          (error) => error.code === "not-found",
+          () => Effect.succeed(null),
+        )
+      : null;
+    const model =
+      saved !== null && (saved.model === input.model || saved.requestedModel === input.model)
+        ? saved.model
+        : yield* validateModel(input.model);
     const preset =
       input.preset !== undefined && isPresetId(input.preset) ? presets[input.preset] : null;
     const profile: FriendProfile = {
       name: input.name,
       preset: preset?.id ?? "custom",
-      model,
+      ...modelBinding(model, options?.ensure ? input.model : undefined),
       description: input.description ?? preset?.description ?? "",
       ...(input.avatar !== undefined ? { avatar: input.avatar } : {}),
       createdAt: host.now(),
       role: preset?.role ?? `${(input.role ?? "").trim()}\n`,
       memory: memoryHeader(input.name),
     };
-    const paths = yield* registry.createFriend(profile);
-    return { profile, paths };
+    const confirm = (existing: FriendProfile) =>
+      existing.preset === profile.preset &&
+      existing.model === profile.model &&
+      existing.role === profile.role &&
+      existing.description === profile.description
+        ? Effect.succeed({ profile: existing, paths: registry.paths(input.name) })
+        : failWith("conflict", "Bot name is already bound to a different definition.");
+    if (saved !== null) return yield* confirm(saved);
+    const created = yield* Effect.result(registry.createFriend(profile));
+    if (created._tag === "Success") return { profile, paths: created.success };
+    if (options?.ensure && created.failure.code === "conflict")
+      return yield* confirm(yield* registry.readFriend(input.name));
+    return yield* Effect.fail(created.failure);
   });
 
 export const listFriends = Effect.gen(function* () {
@@ -145,7 +175,7 @@ export const showFriend = (name: string) =>
     const registry = yield* FriendRegistry;
     const ledger = yield* Ledger;
     yield* checkName("friend", name);
-    const profile = yield* registry.readFriend(name);
+    const { requestedModel: _requestedModel, ...profile } = yield* registry.readFriend(name);
     const sessions = yield* ledger.listSessions().pipe(
       Effect.map((all) => all.filter((s) => s.friend === name)),
       Effect.orElseSucceed(() => null),
@@ -164,7 +194,10 @@ export const setFriend = (name: string, key: string, value: string) =>
     switch (key) {
       case "model": {
         const model = yield* validateModel(value);
-        yield* registry.writeConfig({ ...config, model });
+        yield* registry.writeConfig({
+          ...config,
+          ...modelBinding(model, config.requestedModel === undefined ? undefined : value),
+        });
         return { key, previous: config.model, value: model };
       }
       case "description":
@@ -218,7 +251,7 @@ export const updateFriend = (input: UpdateFriendInput) =>
     const model = yield* validateModel(input.model);
     yield* registry.writeConfig({
       ...configOf(profile),
-      model,
+      ...modelBinding(model, profile.requestedModel === undefined ? undefined : input.model),
       description: input.description,
     });
     if (input.role !== undefined) {
